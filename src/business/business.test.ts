@@ -1,4 +1,4 @@
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../app.js";
@@ -7,6 +7,7 @@ import type { MailMessage, Mailer } from "../auth/mailer.js";
 import { loadEnv, type Env } from "../config/env.js";
 import { ensureAuthIndexes } from "../db/mongo.js";
 import { ensureBusinessIndexes } from "./business.js";
+import { businessDateKey } from "./dashboard.js";
 
 /** Integration tests against a real MongoDB database (mahal_test_business, dropped afterwards). */
 const env: Env = loadEnv({
@@ -117,5 +118,89 @@ describe("business", () => {
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe("VALIDATION_FAILED");
     expect(Object.keys(res.body.error.fields).sort()).toEqual(["currency", "name", "type"]);
+  });
+});
+
+describe("dashboard", () => {
+  it("requires a session and a business", async () => {
+    const anonymous = await request(app).get("/api/business/dashboard");
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    const noBusiness = await agent.get("/api/business/dashboard");
+    expect(noBusiness.status).toBe(404);
+    expect(noBusiness.body.error.code).toBe("BUSINESS_NOT_FOUND");
+  });
+
+  it("reports zeros for a new business, then figures from its own records only", async () => {
+    const agent = await signedInAgent();
+    const created = await agent.post("/api/business").send(validBusiness).expect(201);
+    const businessId = new ObjectId(created.body.data.business.id);
+
+    const empty = await agent.get("/api/business/dashboard").expect(200);
+    expect(empty.body.data.summary.today).toEqual({ salesCount: 0, revenueMinor: 0 });
+    expect(empty.body.data.summary.revenueByDay).toHaveLength(7);
+    expect(empty.body.data.summary.recentSales).toEqual([]);
+
+    const db = client.db(env.MONGODB_DB_NAME);
+    const now = new Date();
+    const todayKey = businessDateKey(now);
+    const yesterday = new Date(now.getTime() - 86_400_000);
+    const yesterdayKey = businessDateKey(yesterday);
+    const longAgo = new Date(now.getTime() - 40 * 86_400_000);
+    const otherBusinessId = new ObjectId();
+
+    await db.collection("sales").insertMany([
+      { businessId, invoiceNo: "INV-1", status: "completed", businessDate: todayKey, customerName: "Walk-in", totalMinor: 1500, costMinor: 900, createdAt: now },
+      { businessId, invoiceNo: "INV-2", status: "completed", businessDate: yesterdayKey, totalMinor: 2000, costMinor: 1200, createdAt: yesterday },
+      { businessId, invoiceNo: "INV-VOID", status: "voided", businessDate: todayKey, totalMinor: 9999, costMinor: 1, createdAt: now },
+      { businessId, invoiceNo: "INV-OLD", status: "completed", businessDate: businessDateKey(longAgo), totalMinor: 5000, costMinor: 1, createdAt: longAgo },
+      { businessId: otherBusinessId, invoiceNo: "OTHER", status: "completed", businessDate: todayKey, totalMinor: 70000, costMinor: 1, createdAt: now },
+    ]);
+    await db.collection("expenses").insertOne({ businessId, businessDate: todayKey, amountMinor: 300 });
+    await db.collection("products").insertMany([
+      { businessId, name: "Rice", unit: "kg", active: true, stockQtyMilli: 2000, reorderLevelMilli: 5000, stockValueMinor: 800 },
+      { businessId, name: "Eggs", unit: "pcs", active: true, stockQtyMilli: 10000, reorderLevelMilli: 1000, stockValueMinor: 3000 },
+      { businessId, name: "Retired", unit: "pcs", active: false, stockQtyMilli: 0, reorderLevelMilli: 5000, stockValueMinor: 500 },
+    ]);
+    await db.collection("purchase_orders").insertMany([
+      { businessId, status: "open" },
+      { businessId, status: "received" },
+    ]);
+
+    const res = await agent.get("/api/business/dashboard").expect(200);
+    const s = res.body.data.summary;
+    // Yesterday only counts toward the month when it falls in the same calendar month.
+    const yesterdayInMonth = yesterdayKey.startsWith(todayKey.slice(0, 7));
+
+    expect(s.currency).toBe("BDT");
+    expect(s.today).toEqual({ salesCount: 1, revenueMinor: 1500 });
+    expect(s.month.revenueMinor).toBe(1500 + (yesterdayInMonth ? 2000 : 0));
+    expect(s.month.costMinor).toBe(900 + (yesterdayInMonth ? 1200 : 0));
+    expect(s.month.grossProfitMinor).toBe(s.month.revenueMinor - s.month.costMinor);
+    expect(s.month.expensesMinor).toBe(300);
+    expect(s.month.netProfitEstimateMinor).toBe(s.month.grossProfitMinor - 300);
+    expect(s.month.salesCount).toBe(yesterdayInMonth ? 2 : 1);
+
+    expect(s.revenueByDay).toHaveLength(7);
+    expect(s.revenueByDay.at(-1)).toEqual({ date: todayKey, revenueMinor: 1500 });
+    expect(s.revenueByDay.at(-2)).toEqual({ date: yesterdayKey, revenueMinor: 2000 });
+
+    expect(s.stock).toEqual({ valueMinor: 3800, productCount: 2, lowStockCount: 1 });
+    expect(s.lowStock).toHaveLength(1);
+    expect(s.lowStock[0]).toMatchObject({ name: "Rice", unit: "kg", qtyMilli: 2000, reorderLevelMilli: 5000 });
+
+    expect(s.purchases).toEqual({ openOrders: 1 });
+    // Latest completed sales first. The voided and other-tenant sales are excluded; INV-OLD is a real completed sale, just older.
+    expect(s.recentSales.map((sale: { invoiceNo: string }) => sale.invoiceNo)).toEqual(["INV-1", "INV-2", "INV-OLD"]);
+    expect(s.recentSales[0]).not.toHaveProperty("costMinor");
+  });
+
+  it("keeps another user's dashboard separate", async () => {
+    const other = await signedInAgent();
+    await other.post("/api/business").send({ ...validBusiness, name: "Other Shop" }).expect(201);
+    const res = await other.get("/api/business/dashboard").expect(200);
+    expect(res.body.data.summary.today.revenueMinor).toBe(0);
+    expect(res.body.data.summary.recentSales).toEqual([]);
   });
 });

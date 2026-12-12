@@ -3,6 +3,7 @@ import { fromNodeHeaders } from "better-auth/node";
 import { MongoServerError, type Collection, type Db, type ObjectId } from "mongodb";
 import { z } from "zod";
 import type { Auth } from "../auth/auth.js";
+import { getDashboardSummary } from "./dashboard.js";
 
 export const BUSINESS_TYPES = [
   "retail",
@@ -86,6 +87,21 @@ export function businessRouter({ auth, db }: { auth: Auth; db: Db }) {
     if (!userId) return;
     const doc = await businesses.findOne({ ownerId: userId });
     res.json({ data: { business: doc ? toPublic(doc) : null } });
+  });
+
+  // Essential figures for the signed-in user's business (see dashboard.ts).
+  router.get("/dashboard", async (req, res) => {
+    const userId = await requireUserId(req, res);
+    if (!userId) return;
+    const business = await businesses.findOne({ ownerId: userId });
+    if (!business?._id) {
+      res.status(404).json({
+        error: { code: "BUSINESS_NOT_FOUND", message: "Create your business first." },
+      });
+      return;
+    }
+    const summary = await getDashboardSummary(db, business._id, business.currency, new Date());
+    res.json({ data: { summary } });
   });
 
   router.post("/", async (req, res) => {
