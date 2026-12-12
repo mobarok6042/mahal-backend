@@ -43,6 +43,8 @@ Express API with authentication (email and password, plus Google) on Better Auth
 | `GET /api/auth/callback/google` | Google returns here after consent (handled by Better Auth) |
 | `POST /api/auth/sign-out` | End the current session |
 | `GET /api/me` | Current user, or 401 |
+| `GET /api/business` | The signed-in user's business, or `null` if none yet |
+| `POST /api/business` with `{name, type, currency, phone?, address?}` | Create the user's business (one per user; 409 if it exists) |
 
 Other `/api/auth/*` routes come from Better Auth. See its documentation for the full list.
 

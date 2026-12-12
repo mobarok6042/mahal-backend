@@ -1,14 +1,17 @@
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
+import type { Db } from "mongodb";
 import type { Auth } from "./auth/auth.js";
+import { businessRouter } from "./business/business.js";
 
 export type AppDependencies = {
   auth: Auth;
+  db: Db;
   appOrigin: string;
 };
 
-export function createApp({ auth, appOrigin }: AppDependencies) {
+export function createApp({ auth, db, appOrigin }: AppDependencies) {
   const app = express();
   app.disable("x-powered-by");
 
@@ -45,6 +48,8 @@ export function createApp({ auth, appOrigin }: AppDependencies) {
       },
     });
   });
+
+  app.use("/api/business", businessRouter({ auth, db }));
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Route not found." } });
