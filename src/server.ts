@@ -1,18 +1,7 @@
-import { createApp } from "./app.js";
-import { createAuth } from "./auth/auth.js";
-import { createMailer } from "./auth/mailer.js";
-import { loadEnv } from "./config/env.js";
-import { connectMongo, ensureAuthIndexes } from "./db/mongo.js";
+import { bootstrap } from "./bootstrap.js";
 
 async function main(): Promise<void> {
-  const env = loadEnv();
-  const mailer = createMailer(env);
-
-  const { client, db } = await connectMongo(env.MONGODB_URI, env.MONGODB_DB_NAME);
-  await ensureAuthIndexes(db);
-
-  const auth = createAuth({ env, db, client, mailer });
-  const app = createApp({ auth, appOrigin: env.APP_ORIGIN });
+  const { app, client, env } = await bootstrap();
 
   const server = app.listen(env.PORT, () => {
     console.info(`Mahal API listening on http://localhost:${env.PORT}`);

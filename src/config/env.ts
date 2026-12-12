@@ -16,6 +16,9 @@ const envSchema = z.object({
 
   GOOGLE_CLIENT_ID: z.string().min(1),
   GOOGLE_CLIENT_SECRET: z.string().min(1),
+
+  // Temporary: lets production write emails to the log until a provider is chosen (PRD Q-17).
+  ALLOW_CONSOLE_MAILER: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
 });
 
 export type Env = z.infer<typeof envSchema>;

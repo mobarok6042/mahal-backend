@@ -11,6 +11,15 @@ Express API with authentication (email and password, plus Google) on Better Auth
    Add `http://localhost:3000` as an authorised JavaScript origin.
 4. In MongoDB Atlas, allow your current IP address under Network Access.
 
+## Deployment (Vercel)
+
+- API: https://mahal-backend-pi.vercel.app (all routes go to `api/index.ts`, see `vercel.json`)
+- Web app: https://mahal-frontend.vercel.app, which forwards `/api/*` to the API
+- `APP_ORIGIN` and `BETTER_AUTH_URL` are both the web app's address, because auth runs through its `/api` proxy.
+- Google OAuth client: JavaScript origin `https://mahal-frontend.vercel.app`, redirect URI `https://mahal-frontend.vercel.app/api/auth/callback/google`
+- MongoDB Atlas must allow `0.0.0.0/0` under Network Access, since Vercel has no fixed outbound IPs.
+- `ALLOW_CONSOLE_MAILER=true` is set until an email provider exists: verification and reset emails go to the Vercel function log.
+
 ## Scripts
 
 | Command | What it does |

@@ -27,10 +27,11 @@ export function createConsoleMailer(): Mailer {
 /**
  * Chooses the mailer for the environment.
  * Production needs a real email provider, which is chosen in Phase 6 (Q-17).
- * Until then the server refuses to start in production rather than silently dropping emails.
+ * Until then the server refuses to start in production rather than silently dropping emails,
+ * unless ALLOW_CONSOLE_MAILER=true opts in to logging them.
  */
 export function createMailer(env: Env): Mailer {
-  if (env.NODE_ENV === "production") {
+  if (env.NODE_ENV === "production" && !env.ALLOW_CONSOLE_MAILER) {
     throw new Error("No email provider is configured for production yet (see PRD Q-17).");
   }
   return createConsoleMailer();
