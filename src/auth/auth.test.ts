@@ -44,7 +44,7 @@ beforeAll(async () => {
   const db = client.db(env.MONGODB_DB_NAME);
   await ensureAuthIndexes(db);
   const auth = createAuth({ env, db, client, mailer: capturingMailer });
-  app = createApp({ auth, db, appOrigin: env.APP_ORIGIN });
+  app = createApp({ auth, db, appOrigin: env.APP_ORIGIN, media: null });
 });
 
 afterAll(async () => {

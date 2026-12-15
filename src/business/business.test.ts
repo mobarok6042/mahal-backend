@@ -8,6 +8,7 @@ import { loadEnv, type Env } from "../config/env.js";
 import { ensureAuthIndexes } from "../db/mongo.js";
 import { ensureBusinessIndexes } from "./business.js";
 import { businessDateKey } from "./dashboard.js";
+import type { ImageStorage } from "../media/images.js";
 
 /** Integration tests against a real MongoDB database (mahal_test_business, dropped afterwards). */
 const env: Env = loadEnv({
@@ -26,11 +27,23 @@ const mailer: Mailer = {
 
 let client: MongoClient;
 let app: ReturnType<typeof createApp>;
+let auth: ReturnType<typeof createAuth>;
+
+/** Fake photo storage: records uploads and can be made to fail. */
+const uploads: { folder: string; dataUrl: string }[] = [];
+let failUploads = false;
+const fakeMedia: ImageStorage = {
+  async uploadImage(dataUrl, folder) {
+    if (failUploads) throw new Error("storage unavailable");
+    uploads.push({ folder, dataUrl });
+    return { url: `https://images.example.test/${uploads.length}.webp`, publicId: `test/${uploads.length}` };
+  },
+};
 
 /** Signs up, verifies and signs in a fresh user. Returns an agent that carries the session cookie. */
-async function signedInAgent() {
+async function signedInAgent(target: ReturnType<typeof createApp> = app) {
   const email = `biz.${Date.now()}.${Math.random().toString(36).slice(2)}@example.com`;
-  const agent = request.agent(app);
+  const agent = request.agent(target);
   await agent
     .post("/api/auth/sign-up/email")
     .set("Origin", env.APP_ORIGIN)
@@ -60,8 +73,8 @@ beforeAll(async () => {
   await client.connect();
   const db = client.db(env.MONGODB_DB_NAME);
   await Promise.all([ensureAuthIndexes(db), ensureBusinessIndexes(db)]);
-  const auth = createAuth({ env, db, client, mailer });
-  app = createApp({ auth, db, appOrigin: env.APP_ORIGIN });
+  auth = createAuth({ env, db, client, mailer });
+  app = createApp({ auth, db, appOrigin: env.APP_ORIGIN, media: fakeMedia });
 });
 
 afterAll(async () => {
@@ -202,5 +215,112 @@ describe("dashboard", () => {
     const res = await other.get("/api/business/dashboard").expect(200);
     expect(res.body.data.summary.today.revenueMinor).toBe(0);
     expect(res.body.data.summary.recentSales).toEqual([]);
+  });
+});
+
+describe("purchases", () => {
+  const validPurchase = {
+    name: "Basmati rice",
+    quantity: "2.5",
+    unit: "kg",
+    unitPrice: "12.50",
+    date: "2026-12-10",
+  };
+  const PNG = "data:image/png;base64,iVBORw0KGgo=";
+
+  it("requires a session and a business", async () => {
+    const anonymous = await request(app).post("/api/business/purchases").send(validPurchase);
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    const noBusiness = await agent.post("/api/business/purchases").send(validPurchase);
+    expect(noBusiness.status).toBe(404);
+    expect(noBusiness.body.error.code).toBe("BUSINESS_NOT_FOUND");
+  });
+
+  it("rejects invalid goods details and names the fields", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const res = await agent.post("/api/business/purchases").send({
+      name: "",
+      quantity: "0",
+      unit: "",
+      unitPrice: "1.234",
+      date: "2026-13-45",
+      photo: "data:text/html;base64,AAAA",
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("VALIDATION_FAILED");
+    expect(Object.keys(res.body.error.fields).sort()).toEqual(["date", "name", "photo", "quantity", "unit", "unitPrice"]);
+  });
+
+  it("rejects a photo over 500 KB", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const res = await agent
+      .post("/api/business/purchases")
+      .send({ ...validPurchase, photo: `data:image/png;base64,${"A".repeat(700_001)}` });
+    expect(res.status).toBe(400);
+    expect(Object.keys(res.body.error.fields)).toEqual(["photo"]);
+  });
+
+  it("records a purchase with integer amounts and lists it without the photo", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const created = await agent
+      .post("/api/business/purchases")
+      .send({ ...validPurchase, photo: PNG })
+      .expect(201);
+    expect(created.body.data.purchase).toMatchObject({
+      name: "Basmati rice",
+      quantityMilli: 2500,
+      unit: "kg",
+      unitPriceMinor: 1250,
+      totalMinor: 3125,
+      businessDate: "2026-12-10",
+      hasPhoto: true,
+    });
+
+    const list = await agent.get("/api/business/purchases").expect(200);
+    expect(list.body.data.purchases).toHaveLength(1);
+    expect(list.body.data.purchases[0]).not.toHaveProperty("photo");
+    expect(list.body.data.purchases[0].totalMinor).toBe(3125);
+    expect(list.body.data.purchases[0].photoUrl).toBe(created.body.data.purchase.photoUrl);
+    expect(list.body.data.purchases[0].photoUrl).toMatch(/^https:\/\/images\.example\.test\//);
+
+    // The photo went to this business's own folder.
+    const businessId = (await agent.get("/api/business")).body.data.business.id;
+    expect(uploads.at(-1)?.folder).toBe(`mahal/${businessId}/purchases`);
+  });
+
+  it("saves nothing when the photo upload fails", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    failUploads = true;
+    try {
+      const res = await agent.post("/api/business/purchases").send({ ...validPurchase, photo: PNG });
+      expect(res.status).toBe(502);
+      expect(res.body.error.code).toBe("PHOTO_UPLOAD_FAILED");
+    } finally {
+      failUploads = false;
+    }
+
+    const list = await agent.get("/api/business/purchases").expect(200);
+    expect(list.body.data.purchases).toHaveLength(0);
+  });
+
+  it("refuses a photo when storage is not configured, and still accepts purchases without one", async () => {
+    const noStorage = createApp({ auth, db: client.db(env.MONGODB_DB_NAME), appOrigin: env.APP_ORIGIN, media: null });
+    const agent = await signedInAgent(noStorage);
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const withPhoto = await agent.post("/api/business/purchases").send({ ...validPurchase, photo: PNG });
+    expect(withPhoto.status).toBe(503);
+    expect(withPhoto.body.error.code).toBe("PHOTO_STORAGE_UNAVAILABLE");
+
+    await agent.post("/api/business/purchases").send(validPurchase).expect(201);
   });
 });

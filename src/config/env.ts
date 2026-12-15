@@ -19,6 +19,21 @@ const envSchema = z.object({
 
   // Temporary: lets production write emails to the log until a provider is chosen (PRD Q-17).
   ALLOW_CONSOLE_MAILER: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+
+  // Photo storage. Optional: without these, photo uploads are refused. All three or none.
+  CLOUDINARY_CLOUD_NAME: z.string().min(1).optional(),
+  CLOUDINARY_API_KEY: z.string().min(1).optional(),
+  CLOUDINARY_API_SECRET: z.string().min(1).optional(),
+}).superRefine((env, ctx) => {
+  const cloudinaryVars = ["CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"] as const;
+  const missing = cloudinaryVars.filter((name) => !env[name]);
+  if (missing.length > 0 && missing.length < cloudinaryVars.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: missing,
+      message: "Set all three Cloudinary variables, or none of them.",
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -4,14 +4,18 @@ import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import type { Db } from "mongodb";
 import type { Auth } from "./auth/auth.js";
 import { businessRouter } from "./business/business.js";
+import { purchasesRouter } from "./business/purchases.js";
+import type { ImageStorage } from "./media/images.js";
 
 export type AppDependencies = {
   auth: Auth;
   db: Db;
   appOrigin: string;
+  /** Photo storage; null when Cloudinary is not configured. */
+  media: ImageStorage | null;
 };
 
-export function createApp({ auth, db, appOrigin }: AppDependencies) {
+export function createApp({ auth, db, appOrigin, media }: AppDependencies) {
   const app = express();
   app.disable("x-powered-by");
 
@@ -20,6 +24,8 @@ export function createApp({ auth, db, appOrigin }: AppDependencies) {
   // Better Auth reads its own request bodies, so it is mounted before express.json().
   app.all("/api/auth/*splat", toNodeHandler(auth));
 
+  // Purchases can carry a photo, so that route accepts a larger body (see purchases.ts).
+  app.use("/api/business/purchases", express.json({ limit: "1mb" }));
   app.use(express.json({ limit: "100kb" }));
 
   app.get("/health", (_req, res) => {
@@ -49,6 +55,7 @@ export function createApp({ auth, db, appOrigin }: AppDependencies) {
     });
   });
 
+  app.use("/api/business/purchases", purchasesRouter({ auth, db, media }));
   app.use("/api/business", businessRouter({ auth, db }));
 
   app.use((_req: Request, res: Response) => {
