@@ -324,3 +324,102 @@ describe("purchases", () => {
     await agent.post("/api/business/purchases").send(validPurchase).expect(201);
   });
 });
+
+describe("sales", () => {
+  const saleBody = (overrides: Record<string, unknown> = {}) => ({
+    customerName: "Rahim Uddin",
+    customerPhone: "+880 1700-000000",
+    sellerName: "Karim",
+    soldAt: new Date().toISOString(),
+    items: [
+      { name: "Milk", quantity: "2", unit: "L", unitPrice: "10.00" },
+      { name: "Rice", quantity: "1.5", unit: "kg", unitPrice: "3.25" },
+    ],
+    ...overrides,
+  });
+
+  it("requires a session and a business", async () => {
+    const anonymous = await request(app).post("/api/business/sales").send(saleBody());
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    const noBusiness = await agent.post("/api/business/sales").send(saleBody());
+    expect(noBusiness.status).toBe(404);
+    expect(noBusiness.body.error.code).toBe("BUSINESS_NOT_FOUND");
+  });
+
+  it("rejects invalid sales and names the fields", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const res = await agent.post("/api/business/sales").send({
+      customerPhone: "call me",
+      sellerName: "",
+      soldAt: "tomorrow",
+      items: [],
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("VALIDATION_FAILED");
+    expect(Object.keys(res.body.error.fields).sort()).toEqual(["customerPhone", "items", "sellerName", "soldAt"]);
+
+    const badLine = await agent.post("/api/business/sales").send(
+      saleBody({ items: [{ name: "Milk", quantity: "0", unit: "L", unitPrice: "1" }] }),
+    );
+    expect(badLine.status).toBe(400);
+    expect(Object.keys(badLine.body.error.fields)).toEqual(["items"]);
+  });
+
+  it("refuses a sale dated in the future", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const later = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const res = await agent.post("/api/business/sales").send(saleBody({ soldAt: later }));
+    expect(res.status).toBe(400);
+    expect(Object.keys(res.body.error.fields)).toEqual(["soldAt"]);
+  });
+
+  it("records sales with integer totals and sequential invoice numbers", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const first = await agent.post("/api/business/sales").send(saleBody()).expect(201);
+    expect(first.body.data.sale).toMatchObject({
+      invoiceNo: "INV-000001",
+      customerName: "Rahim Uddin",
+      customerPhone: "+880 1700-000000",
+      sellerName: "Karim",
+      totalMinor: 2488, // 2 x 10.00 + 1.5 x 3.25 = 24.88
+    });
+    expect(first.body.data.sale.items).toEqual([
+      { name: "Milk", quantityMilli: 2000, unit: "L", unitPriceMinor: 1000, lineTotalMinor: 2000 },
+      { name: "Rice", quantityMilli: 1500, unit: "kg", unitPriceMinor: 325, lineTotalMinor: 488 },
+    ]);
+
+    const walkIn = await agent
+      .post("/api/business/sales")
+      .send(saleBody({ customerName: "", customerPhone: "" }))
+      .expect(201);
+    expect(walkIn.body.data.sale).toMatchObject({
+      invoiceNo: "INV-000002",
+      customerName: "Walk-in customer",
+      customerPhone: null,
+    });
+  });
+
+  it("lists recent sales and includes them in the dashboard", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    await agent.post("/api/business/sales").send(saleBody()).expect(201);
+    await agent.post("/api/business/sales").send(saleBody()).expect(201);
+
+    const list = await agent.get("/api/business/sales").expect(200);
+    expect(list.body.data.sales.map((s: { invoiceNo: string }) => s.invoiceNo).sort()).toEqual([
+      "INV-000001",
+      "INV-000002",
+    ]);
+    expect(list.body.data.sales[0].items).toHaveLength(2);
+
+    const dashboard = await agent.get("/api/business/dashboard").expect(200);
+    expect(dashboard.body.data.summary.today).toEqual({ salesCount: 2, revenueMinor: 4976 });
+  });
+});

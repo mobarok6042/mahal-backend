@@ -1,0 +1,204 @@
+import { Router, type Request, type Response } from "express";
+import { fromNodeHeaders } from "better-auth/node";
+import type { Collection, Db, ObjectId } from "mongodb";
+import { z } from "zod";
+import type { Auth } from "../auth/auth.js";
+import { businessCollection } from "./business.js";
+import { toPurchaseAmounts } from "./purchases.js";
+
+/** Most products one sale can list. */
+export const MAX_SALE_LINES = 50;
+/** A sale may not be dated more than this far in the future (clock drift allowance). */
+const MAX_FUTURE_MS = 5 * 60 * 1000;
+const PHONE_PATTERN = /^\+?[\d\s()-]{6,25}$/;
+
+const saleLineSchema = z.object({
+  name: z.string().trim().min(1, "Enter the product name.").max(120, "Product name must be 120 characters or fewer."),
+  quantity: z
+    .string()
+    .trim()
+    .regex(/^\d{1,9}(\.\d{1,3})?$/, "Enter a quantity, up to 3 decimal places.")
+    .refine((value) => Number(value) > 0, "Quantity must be more than zero."),
+  unit: z.string().trim().min(1, "Enter a unit, such as kg or pcs.").max(20, "Unit must be 20 characters or fewer."),
+  unitPrice: z
+    .string()
+    .trim()
+    .regex(/^\d{1,9}(\.\d{1,2})?$/, "Enter a price with up to 2 decimal places."),
+});
+
+export const saleSchema = z.object({
+  customerName: z.string().trim().max(120, "Customer name must be 120 characters or fewer.").optional(),
+  customerPhone: z
+    .string()
+    .trim()
+    .refine((value) => value === "" || PHONE_PATTERN.test(value), "Enter a valid phone number.")
+    .optional(),
+  sellerName: z.string().trim().min(1, "Enter the seller's name.").max(120, "Seller name must be 120 characters or fewer."),
+  soldAt: z.iso.datetime({ offset: true, message: "Enter a valid date and time." }),
+  items: z
+    .array(saleLineSchema)
+    .min(1, "Add at least one product.")
+    .max(MAX_SALE_LINES, `A sale can have up to ${MAX_SALE_LINES} products.`),
+});
+
+type SaleLineDoc = {
+  name: string;
+  quantityMilli: number;
+  unit: string;
+  unitPriceMinor: number;
+  lineTotalMinor: number;
+};
+
+type SaleDoc = {
+  _id?: ObjectId;
+  businessId: ObjectId;
+  invoiceNo: string;
+  status: "completed";
+  businessDate: string;
+  soldAt: Date;
+  customerName: string;
+  customerPhone: string | null;
+  sellerName: string;
+  items: SaleLineDoc[];
+  totalMinor: number;
+  /** Cost of goods. Not captured yet, so it is stored as 0 until the cost is recorded. */
+  costMinor: number;
+  createdBy: string;
+  createdAt: Date;
+};
+
+type CounterDoc = { _id: string; seq: number };
+
+export const WALK_IN_CUSTOMER = "Walk-in customer";
+
+export function salesCollection(db: Db): Collection<SaleDoc> {
+  return db.collection<SaleDoc>("sales");
+}
+
+/** Invoice numbers are unique per business. Indexes are created at startup. */
+export async function ensureSaleIndexes(db: Db): Promise<void> {
+  await salesCollection(db).createIndex({ businessId: 1, invoiceNo: 1 }, { unique: true });
+}
+
+function formatInvoiceNo(seq: number): string {
+  return `INV-${String(seq).padStart(6, "0")}`;
+}
+
+/** Next invoice number for the business: one atomic counter per business. */
+async function nextInvoiceNo(db: Db, businessId: ObjectId): Promise<string> {
+  const counters = db.collection<CounterDoc>("counters");
+  const counter = await counters.findOneAndUpdate(
+    { _id: `invoice:${businessId.toHexString()}` },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: "after" },
+  );
+  if (!counter) throw new Error("Invoice counter was not returned");
+  return formatInvoiceNo(counter.seq);
+}
+
+function toPublic(doc: SaleDoc & { _id: ObjectId }) {
+  return {
+    id: doc._id.toHexString(),
+    invoiceNo: doc.invoiceNo,
+    soldAt: doc.soldAt.toISOString(),
+    businessDate: doc.businessDate,
+    customerName: doc.customerName,
+    customerPhone: doc.customerPhone,
+    sellerName: doc.sellerName,
+    items: doc.items.map((item) => ({
+      name: item.name,
+      quantityMilli: item.quantityMilli,
+      unit: item.unit,
+      unitPriceMinor: item.unitPriceMinor,
+      lineTotalMinor: item.lineTotalMinor,
+    })),
+    totalMinor: doc.totalMinor,
+  };
+}
+
+/** Routes for recording sales and listing the latest ones. */
+export function salesRouter({ auth, db }: { auth: Auth; db: Db }) {
+  const router = Router();
+  const sales = salesCollection(db);
+  const businesses = businessCollection(db);
+
+  async function requireBusiness(req: Request, res: Response) {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session) {
+      res.status(401).json({ error: { code: "AUTH_REQUIRED", message: "Sign in required." } });
+      return null;
+    }
+    const business = await businesses.findOne({ ownerId: session.user.id });
+    if (!business?._id) {
+      res.status(404).json({ error: { code: "BUSINESS_NOT_FOUND", message: "Create your business first." } });
+      return null;
+    }
+    return { userId: session.user.id, businessId: business._id };
+  }
+
+  // The latest sales for the business, newest first.
+  router.get("/", async (req, res) => {
+    const scope = await requireBusiness(req, res);
+    if (!scope) return;
+    const docs = await sales
+      .find({ businessId: scope.businessId, status: "completed" })
+      .sort({ soldAt: -1, createdAt: -1 })
+      .limit(20)
+      .toArray();
+    res.json({ data: { sales: docs.map((doc) => toPublic(doc as SaleDoc & { _id: ObjectId })) } });
+  });
+
+  router.post("/", async (req, res) => {
+    const scope = await requireBusiness(req, res);
+    if (!scope) return;
+
+    const parsed = saleSchema.safeParse(req.body);
+    const fields: Record<string, string[]> = parsed.success ? {} : z.flattenError(parsed.error).fieldErrors;
+
+    const soldAt = parsed.success ? new Date(parsed.data.soldAt) : null;
+    if (soldAt && soldAt.getTime() > Date.now() + MAX_FUTURE_MS) {
+      fields.soldAt = ["The sale cannot be dated in the future."];
+    }
+    if (!parsed.success || Object.keys(fields).length > 0 || !soldAt) {
+      res.status(400).json({
+        error: { code: "VALIDATION_FAILED", message: "Check the highlighted fields.", fields },
+      });
+      return;
+    }
+
+    const { customerName, customerPhone, sellerName, items } = parsed.data;
+    const lines: SaleLineDoc[] = items.map((item) => {
+      const amounts = toPurchaseAmounts(item.quantity, item.unitPrice);
+      return {
+        name: item.name,
+        quantityMilli: amounts.quantityMilli,
+        unit: item.unit,
+        unitPriceMinor: amounts.unitPriceMinor,
+        lineTotalMinor: amounts.totalMinor,
+      };
+    });
+    const totalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0);
+    const now = new Date();
+    const invoiceNo = await nextInvoiceNo(db, scope.businessId);
+
+    const doc: SaleDoc = {
+      businessId: scope.businessId,
+      invoiceNo,
+      status: "completed",
+      businessDate: soldAt.toISOString().slice(0, 10),
+      soldAt,
+      customerName: customerName || WALK_IN_CUSTOMER,
+      customerPhone: customerPhone || null,
+      sellerName,
+      items: lines,
+      totalMinor,
+      costMinor: 0,
+      createdBy: scope.userId,
+      createdAt: now,
+    };
+    const { insertedId } = await sales.insertOne(doc);
+    res.status(201).json({ data: { sale: toPublic({ ...doc, _id: insertedId }) } });
+  });
+
+  return router;
+}

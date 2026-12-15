@@ -6,6 +6,7 @@ import { connectMongo, ensureAuthIndexes } from "./db/mongo.js";
 import { ensureBusinessIndexes } from "./business/business.js";
 import { ensureDashboardIndexes } from "./business/dashboard.js";
 import { ensurePurchaseIndexes } from "./business/purchases.js";
+import { ensureSaleIndexes } from "./business/sales.js";
 import { createCloudinaryStorage } from "./media/images.js";
 
 /** Loads config, connects to MongoDB and builds the Express app. Shared by the server and the Vercel function. */
@@ -18,6 +19,7 @@ export async function bootstrap(env: Env = loadEnv()) {
     ensureBusinessIndexes(db),
     ensureDashboardIndexes(db),
     ensurePurchaseIndexes(db),
+    ensureSaleIndexes(db),
   ]);
 
   const auth = createAuth({ env, db, client, mailer });
