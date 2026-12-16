@@ -69,7 +69,8 @@ export async function getDashboardSummary(
           {
             $group: {
               _id: "$businessDate",
-              revenueMinor: { $sum: "$totalMinor" },
+              // Revenue excludes VAT. Sales made before VAT was stored have no subtotal, so use their total.
+              revenueMinor: { $sum: { $ifNull: ["$subtotalMinor", "$totalMinor"] } },
               costMinor: { $sum: "$costMinor" },
               salesCount: { $sum: 1 },
             },

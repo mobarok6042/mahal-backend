@@ -11,6 +11,8 @@ export const MAX_SALE_LINES = 50;
 /** A sale may not be dated more than this far in the future (clock drift allowance). */
 const MAX_FUTURE_MS = 5 * 60 * 1000;
 const PHONE_PATTERN = /^\+?[\d\s()-]{6,25}$/;
+/** VAT rate as a percentage, up to two decimal places (for example 15 or 7.5). */
+const VAT_PATTERN = /^\d{1,3}(\.\d{1,2})?$/;
 
 const saleLineSchema = z.object({
   name: z.string().trim().min(1, "Enter the product name.").max(120, "Product name must be 120 characters or fewer."),
@@ -35,6 +37,12 @@ export const saleSchema = z.object({
     .optional(),
   sellerName: z.string().trim().min(1, "Enter the seller's name.").max(120, "Seller name must be 120 characters or fewer."),
   soldAt: z.iso.datetime({ offset: true, message: "Enter a valid date and time." }),
+  vatPercent: z
+    .string()
+    .trim()
+    .regex(VAT_PATTERN, "Enter a VAT rate from 0 to 100, up to 2 decimal places.")
+    .refine((value) => Number(value) <= 100, "VAT cannot be more than 100%.")
+    .optional(),
   items: z
     .array(saleLineSchema)
     .min(1, "Add at least one product.")
@@ -60,6 +68,12 @@ type SaleDoc = {
   customerPhone: string | null;
   sellerName: string;
   items: SaleLineDoc[];
+  /** Sum of the line totals, before VAT. Revenue is counted on this amount. */
+  subtotalMinor: number;
+  /** VAT rate in hundredths of a percent (15% = 1500). */
+  vatBasisPoints: number;
+  vatMinor: number;
+  /** What the customer pays: subtotal plus VAT. */
   totalMinor: number;
   /** Cost of goods. Not captured yet, so it is stored as 0 until the cost is recorded. */
   costMinor: number;
@@ -112,6 +126,9 @@ function toPublic(doc: SaleDoc & { _id: ObjectId }) {
       unitPriceMinor: item.unitPriceMinor,
       lineTotalMinor: item.lineTotalMinor,
     })),
+    subtotalMinor: doc.subtotalMinor,
+    vatPercent: doc.vatBasisPoints / 100,
+    vatMinor: doc.vatMinor,
     totalMinor: doc.totalMinor,
   };
 }
@@ -177,7 +194,11 @@ export function salesRouter({ auth, db }: { auth: Auth; db: Db }) {
         lineTotalMinor: amounts.totalMinor,
       };
     });
-    const totalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0);
+    const subtotalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0);
+    // VAT is a rate in hundredths of a percent, rounded half up to the nearest cent.
+    const vatBasisPoints = Math.round(Number(parsed.data.vatPercent ?? "0") * 100);
+    const vatMinor = Math.round((subtotalMinor * vatBasisPoints) / 10000);
+    const totalMinor = subtotalMinor + vatMinor;
     const now = new Date();
     const invoiceNo = await nextInvoiceNo(db, scope.businessId);
 
@@ -191,6 +212,9 @@ export function salesRouter({ auth, db }: { auth: Auth; db: Db }) {
       customerPhone: customerPhone || null,
       sellerName,
       items: lines,
+      subtotalMinor,
+      vatBasisPoints,
+      vatMinor,
       totalMinor,
       costMinor: 0,
       createdBy: scope.userId,
