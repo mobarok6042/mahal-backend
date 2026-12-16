@@ -3,6 +3,7 @@ import type { Db, ObjectId } from "mongodb";
 /** Days shown in the revenue chart, ending today. */
 export const REVENUE_DAYS = 7;
 const RECENT_SALES = 5;
+const RECENT_EXPENSES = 5;
 const LOW_STOCK = 5;
 
 export type DashboardSummary = {
@@ -21,6 +22,7 @@ export type DashboardSummary = {
   stock: { valueMinor: number; productCount: number; lowStockCount: number };
   lowStock: { id: string; name: string; unit: string; qtyMilli: number; reorderLevelMilli: number }[];
   recentSales: { id: string; invoiceNo: string; customerName: string | null; totalMinor: number; createdAt: string }[];
+  recentExpenses: { id: string; title: string; category: string; amountMinor: number; businessDate: string }[];
   purchases: { openOrders: number };
   revenueByDay: { date: string; revenueMinor: number }[];
 };
@@ -123,6 +125,13 @@ export async function getDashboardSummary(
       db.collection("purchase_orders").countDocuments({ businessId, status: "open" }),
     ]);
 
+  const recentExpenseDocs = await db
+    .collection<{ _id: ObjectId; title: string; category: string; amountMinor: number; businessDate: string }>("expenses")
+    .find({ businessId })
+    .sort({ businessDate: -1, createdAt: -1 })
+    .limit(RECENT_EXPENSES)
+    .toArray();
+
   const salesMap = new Map(salesByDay.map((row) => [row._id, row]));
   const expensesMap = new Map(expensesByDay.map((row) => [row._id, row.expensesMinor]));
 
@@ -172,6 +181,13 @@ export async function getDashboardSummary(
       customerName: doc.customerName ?? null,
       totalMinor: doc.totalMinor,
       createdAt: doc.createdAt.toISOString(),
+    })),
+    recentExpenses: recentExpenseDocs.map((doc) => ({
+      id: doc._id.toHexString(),
+      title: doc.title,
+      category: doc.category,
+      amountMinor: doc.amountMinor,
+      businessDate: doc.businessDate,
     })),
     purchases: { openOrders },
     revenueByDay: days.map((date) => ({

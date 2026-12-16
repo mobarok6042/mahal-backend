@@ -4,6 +4,7 @@ import { fromNodeHeaders, toNodeHandler } from "better-auth/node";
 import type { Db } from "mongodb";
 import type { Auth } from "./auth/auth.js";
 import { businessRouter } from "./business/business.js";
+import { expensesRouter } from "./business/expenses.js";
 import { purchasesRouter } from "./business/purchases.js";
 import { salesRouter } from "./business/sales.js";
 import type { ImageStorage } from "./media/images.js";
@@ -58,6 +59,7 @@ export function createApp({ auth, db, appOrigin, media }: AppDependencies) {
 
   app.use("/api/business/purchases", purchasesRouter({ auth, db, media }));
   app.use("/api/business/sales", salesRouter({ auth, db }));
+  app.use("/api/business/expenses", expensesRouter({ auth, db }));
   app.use("/api/business", businessRouter({ auth, db }));
 
   app.use((_req: Request, res: Response) => {

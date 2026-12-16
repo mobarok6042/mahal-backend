@@ -589,3 +589,62 @@ describe("sales", () => {
     expect(Object.keys(oldUnit.body.error.fields)).toEqual(["items"]);
   });
 });
+
+describe("expenses", () => {
+  const expenseBody = (overrides: Record<string, unknown> = {}) => ({
+    title: "Shop rent",
+    category: "rent",
+    amount: "250.00",
+    date: businessDateKey(new Date()),
+    note: "",
+    ...overrides,
+  });
+
+  it("requires a session and a business", async () => {
+    const anonymous = await request(app).post("/api/business/expenses").send(expenseBody());
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    const noBusiness = await agent.post("/api/business/expenses").send(expenseBody());
+    expect(noBusiness.status).toBe(404);
+  });
+
+  it("rejects invalid expenses and names the fields", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const res = await agent
+      .post("/api/business/expenses")
+      .send(expenseBody({ title: "", category: "snacks", amount: "0", date: "not-a-date" }))
+      .expect(400);
+    expect(res.body.error.code).toBe("VALIDATION_FAILED");
+    expect(Object.keys(res.body.error.fields).sort()).toEqual(["amount", "category", "date", "title"]);
+  });
+
+  it("records expenses in cents, lists them, and counts them on the dashboard", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const rent = await agent.post("/api/business/expenses").send(expenseBody()).expect(201);
+    expect(rent.body.data.expense).toMatchObject({
+      title: "Shop rent",
+      category: "rent",
+      amountMinor: 25000,
+      businessDate: businessDateKey(new Date()),
+      note: null,
+    });
+    await agent
+      .post("/api/business/expenses")
+      .send(expenseBody({ title: "Electricity", category: "utilities", amount: "12.50", note: "March bill" }))
+      .expect(201);
+
+    const list = await agent.get("/api/business/expenses").expect(200);
+    expect(list.body.data.expenses).toHaveLength(2);
+
+    const dashboard = await agent.get("/api/business/dashboard").expect(200);
+    const summary = dashboard.body.data.summary;
+    expect(summary.month.expensesMinor).toBe(26250);
+    expect(summary.month.netProfitEstimateMinor).toBe(summary.month.grossProfitMinor - 26250);
+    expect(summary.recentExpenses.map((e: { title: string }) => e.title)).toEqual(["Electricity", "Shop rent"]);
+  });
+});
