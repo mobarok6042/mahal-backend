@@ -5,6 +5,8 @@ import { z } from "zod";
 import type { Auth } from "../auth/auth.js";
 import { businessCollection } from "./business.js";
 import { toPurchaseAmounts } from "./purchases.js";
+import { findShortfalls, restoreStock, takeStock, type StockLine, type StockShortfall, type TakenStock } from "./stock.js";
+import { unitSchema } from "./units.js";
 
 /** Most products one sale can list. */
 export const MAX_SALE_LINES = 50;
@@ -21,7 +23,7 @@ const saleLineSchema = z.object({
     .trim()
     .regex(/^\d{1,9}(\.\d{1,3})?$/, "Enter a quantity, up to 3 decimal places.")
     .refine((value) => Number(value) > 0, "Quantity must be more than zero."),
-  unit: z.string().trim().min(1, "Enter a unit, such as kg or pcs.").max(20, "Unit must be 20 characters or fewer."),
+  unit: unitSchema,
   unitPrice: z
     .string()
     .trim()
@@ -75,7 +77,7 @@ type SaleDoc = {
   vatMinor: number;
   /** What the customer pays: subtotal plus VAT. */
   totalMinor: number;
-  /** Cost of goods. Not captured yet, so it is stored as 0 until the cost is recorded. */
+  /** Cost of the goods sold, at the average purchase cost when the sale was made. */
   costMinor: number;
   createdBy: string;
   createdAt: Date;
@@ -130,6 +132,15 @@ function toPublic(doc: SaleDoc & { _id: ObjectId }) {
     vatPercent: doc.vatBasisPoints / 100,
     vatMinor: doc.vatMinor,
     totalMinor: doc.totalMinor,
+  };
+}
+
+/** Error body for a sale that asks for goods that are not in stock, or more than is in stock. */
+function stockError(stock: StockShortfall[]) {
+  return {
+    code: "INSUFFICIENT_STOCK",
+    message: "Some products are not in stock or do not have enough quantity.",
+    stock,
   };
 }
 
@@ -199,29 +210,59 @@ export function salesRouter({ auth, db }: { auth: Auth; db: Db }) {
     const vatBasisPoints = Math.round(Number(parsed.data.vatPercent ?? "0") * 100);
     const vatMinor = Math.round((subtotalMinor * vatBasisPoints) / 10000);
     const totalMinor = subtotalMinor + vatMinor;
-    const now = new Date();
-    const invoiceNo = await nextInvoiceNo(db, scope.businessId);
+    // Check every line before taking any stock, so the seller sees all the shortages at once.
+    // Stock is checked in each product's own unit, so a sale in tons or dozens is converted there.
+    const stockLines: StockLine[] = items.map((item) => ({
+      name: item.name,
+      unit: item.unit,
+      quantityMilli: toPurchaseAmounts(item.quantity, item.unitPrice).quantityMilli,
+    }));
+    const shortfalls = await findShortfalls(db, scope.businessId, stockLines);
+    if (shortfalls.length > 0) {
+      res.status(409).json({ error: stockError(shortfalls) });
+      return;
+    }
 
-    const doc: SaleDoc = {
-      businessId: scope.businessId,
-      invoiceNo,
-      status: "completed",
-      businessDate: soldAt.toISOString().slice(0, 10),
-      soldAt,
-      customerName: customerName || WALK_IN_CUSTOMER,
-      customerPhone: customerPhone || null,
-      sellerName,
-      items: lines,
-      subtotalMinor,
-      vatBasisPoints,
-      vatMinor,
-      totalMinor,
-      costMinor: 0,
-      createdBy: scope.userId,
-      createdAt: now,
-    };
-    const { insertedId } = await sales.insertOne(doc);
-    res.status(201).json({ data: { sale: toPublic({ ...doc, _id: insertedId }) } });
+    // Take the stock line by line. If a line fails because another sale took it first, put back what was taken.
+    const taken: TakenStock[] = [];
+    for (const line of stockLines) {
+      const result = await takeStock(db, scope.businessId, line);
+      if (!result) {
+        await restoreStock(db, taken);
+        res.status(409).json({ error: stockError(await findShortfalls(db, scope.businessId, [line])) });
+        return;
+      }
+      taken.push(result);
+    }
+
+    const now = new Date();
+    try {
+      const invoiceNo = await nextInvoiceNo(db, scope.businessId);
+      const doc: SaleDoc = {
+        businessId: scope.businessId,
+        invoiceNo,
+        status: "completed",
+        businessDate: soldAt.toISOString().slice(0, 10),
+        soldAt,
+        customerName: customerName || WALK_IN_CUSTOMER,
+        customerPhone: customerPhone || null,
+        sellerName,
+        items: lines,
+        subtotalMinor,
+        vatBasisPoints,
+        vatMinor,
+        totalMinor,
+        costMinor: taken.reduce((sum, item) => sum + item.costMinor, 0),
+        createdBy: scope.userId,
+        createdAt: now,
+      };
+      const { insertedId } = await sales.insertOne(doc);
+      res.status(201).json({ data: { sale: toPublic({ ...doc, _id: insertedId }) } });
+    } catch (err) {
+      // The sale was not saved, so the stock it took goes back.
+      await restoreStock(db, taken);
+      throw err;
+    }
   });
 
   return router;

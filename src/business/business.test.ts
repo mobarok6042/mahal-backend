@@ -8,6 +8,7 @@ import { loadEnv, type Env } from "../config/env.js";
 import { ensureAuthIndexes } from "../db/mongo.js";
 import { ensureBusinessIndexes } from "./business.js";
 import { businessDateKey } from "./dashboard.js";
+import { ensureProductIndexes } from "./stock.js";
 import type { ImageStorage } from "../media/images.js";
 
 /** Integration tests against a real MongoDB database (mahal_test_business, dropped afterwards). */
@@ -72,7 +73,7 @@ beforeAll(async () => {
   client = new MongoClient(env.MONGODB_URI, { appName: "mahal-backend-tests" });
   await client.connect();
   const db = client.db(env.MONGODB_DB_NAME);
-  await Promise.all([ensureAuthIndexes(db), ensureBusinessIndexes(db)]);
+  await Promise.all([ensureAuthIndexes(db), ensureBusinessIndexes(db), ensureProductIndexes(db)]);
   auth = createAuth({ env, db, client, mailer });
   app = createApp({ auth, db, appOrigin: env.APP_ORIGIN, media: fakeMedia });
 });
@@ -222,7 +223,7 @@ describe("purchases", () => {
   const validPurchase = {
     name: "Basmati rice",
     quantity: "2.5",
-    unit: "kg",
+    unit: "kgs",
     unitPrice: "12.50",
     date: "2026-12-10",
   };
@@ -276,7 +277,7 @@ describe("purchases", () => {
     expect(created.body.data.purchase).toMatchObject({
       name: "Basmati rice",
       quantityMilli: 2500,
-      unit: "kg",
+      unit: "kgs",
       unitPriceMinor: 1250,
       totalMinor: 3125,
       businessDate: "2026-12-10",
@@ -332,11 +333,28 @@ describe("sales", () => {
     sellerName: "Karim",
     soldAt: new Date().toISOString(),
     items: [
-      { name: "Milk", quantity: "2", unit: "L", unitPrice: "10.00" },
-      { name: "Rice", quantity: "1.5", unit: "kg", unitPrice: "3.25" },
+      { name: "Milk", quantity: "2", unit: "liters", unitPrice: "10.00" },
+      { name: "Rice", quantity: "1.5", unit: "kgs", unitPrice: "3.25" },
     ],
     ...overrides,
   });
+
+  /** Records a purchase, so the business has stock to sell. */
+  async function buyStock(
+    agent: Awaited<ReturnType<typeof signedInAgent>>,
+    name: string,
+    unit: string,
+    quantity: string,
+    unitPrice: string,
+  ) {
+    await agent
+      .post("/api/business/purchases")
+      .send({ name, quantity, unit, unitPrice, date: businessDateKey(new Date()) })
+      .expect(201);
+  }
+
+  const milkSale = (quantity: string) =>
+    saleBody({ items: [{ name: "Milk", quantity, unit: "liters", unitPrice: "10.00" }] });
 
   it("requires a session and a business", async () => {
     const anonymous = await request(app).post("/api/business/sales").send(saleBody());
@@ -363,7 +381,7 @@ describe("sales", () => {
     expect(Object.keys(res.body.error.fields).sort()).toEqual(["customerPhone", "items", "sellerName", "soldAt"]);
 
     const badLine = await agent.post("/api/business/sales").send(
-      saleBody({ items: [{ name: "Milk", quantity: "0", unit: "L", unitPrice: "1" }] }),
+      saleBody({ items: [{ name: "Milk", quantity: "0", unit: "liters", unitPrice: "1" }] }),
     );
     expect(badLine.status).toBe(400);
     expect(Object.keys(badLine.body.error.fields)).toEqual(["items"]);
@@ -381,6 +399,8 @@ describe("sales", () => {
   it("records sales with integer totals and sequential invoice numbers", async () => {
     const agent = await signedInAgent();
     await agent.post("/api/business").send(validBusiness).expect(201);
+    await buyStock(agent, "Milk", "liters", "10", "5.00");
+    await buyStock(agent, "Rice", "kgs", "5", "2.00");
 
     const first = await agent.post("/api/business/sales").send(saleBody()).expect(201);
     expect(first.body.data.sale).toMatchObject({
@@ -391,8 +411,8 @@ describe("sales", () => {
       totalMinor: 2488, // 2 x 10.00 + 1.5 x 3.25 = 24.88
     });
     expect(first.body.data.sale.items).toEqual([
-      { name: "Milk", quantityMilli: 2000, unit: "L", unitPriceMinor: 1000, lineTotalMinor: 2000 },
-      { name: "Rice", quantityMilli: 1500, unit: "kg", unitPriceMinor: 325, lineTotalMinor: 488 },
+      { name: "Milk", quantityMilli: 2000, unit: "liters", unitPriceMinor: 1000, lineTotalMinor: 2000 },
+      { name: "Rice", quantityMilli: 1500, unit: "kgs", unitPriceMinor: 325, lineTotalMinor: 488 },
     ]);
 
     const walkIn = await agent
@@ -409,6 +429,8 @@ describe("sales", () => {
   it("lists recent sales and includes them in the dashboard", async () => {
     const agent = await signedInAgent();
     await agent.post("/api/business").send(validBusiness).expect(201);
+    await buyStock(agent, "Milk", "liters", "10", "5.00");
+    await buyStock(agent, "Rice", "kgs", "5", "2.00");
     await agent.post("/api/business/sales").send(saleBody()).expect(201);
     await agent.post("/api/business/sales").send(saleBody()).expect(201);
 
@@ -421,5 +443,149 @@ describe("sales", () => {
 
     const dashboard = await agent.get("/api/business/dashboard").expect(200);
     expect(dashboard.body.data.summary.today).toEqual({ salesCount: 2, revenueMinor: 4976 });
+  });
+
+  it("refuses goods that are not in stock, names each shortfall and saves nothing", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    await buyStock(agent, "Milk", "liters", "3", "10.00");
+
+    const res = await agent.post("/api/business/sales").send(
+      saleBody({
+        items: [
+          { name: "Milk", quantity: "2", unit: "liters", unitPrice: "10.00" },
+          { name: "Eggs", quantity: "3", unit: "pieces", unitPrice: "5.00" },
+          { name: "Rice", quantity: "1", unit: "kgs", unitPrice: "3.25" },
+        ],
+      }),
+    );
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("INSUFFICIENT_STOCK");
+    expect(res.body.error.stock).toEqual([
+      { name: "Eggs", unit: "pieces", requestedMilli: 3000, availableMilli: 0, reason: "not_in_stock" },
+      { name: "Rice", unit: "kgs", requestedMilli: 1000, availableMilli: 0, reason: "not_in_stock" },
+    ]);
+
+    // Nothing was saved and no invoice number was used, so the next sale is INV-000001.
+    const list = await agent.get("/api/business/sales").expect(200);
+    expect(list.body.data.sales).toEqual([]);
+    const ok = await agent.post("/api/business/sales").send(milkSale("3")).expect(201);
+    expect(ok.body.data.sale.invoiceNo).toBe("INV-000001");
+  });
+
+  it("takes sold goods out of stock and refuses a sale that asks for more than is left", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    await buyStock(agent, "Milk", "liters", "3", "10.00");
+
+    await agent.post("/api/business/sales").send(milkSale("2")).expect(201);
+
+    const short = await agent.post("/api/business/sales").send(milkSale("2")).expect(409);
+    expect(short.body.error.stock).toEqual([
+      { name: "Milk", unit: "liters", requestedMilli: 2000, availableMilli: 1000, reason: "insufficient" },
+    ]);
+
+    // The refused sale took nothing, so the last litre can still be sold.
+    await agent.post("/api/business/sales").send(milkSale("1")).expect(201);
+
+    // Two lines for the same product are checked together, not one at a time.
+    const twoLines = await agent
+      .post("/api/business/sales")
+      .send(
+        saleBody({
+          items: [
+            { name: "Milk", quantity: "1", unit: "liters", unitPrice: "10.00" },
+            { name: "Milk", quantity: "1", unit: "liters", unitPrice: "10.00" },
+          ],
+        }),
+      )
+      .expect(409);
+    expect(twoLines.body.error.stock).toEqual([
+      { name: "Milk", unit: "liters", requestedMilli: 2000, availableMilli: 0, reason: "insufficient" },
+    ]);
+  });
+
+  it("records the cost of the goods sold at the average purchase cost", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    // 4 litres for 40.00 in total: an average cost of 10.00 a litre.
+    await buyStock(agent, "Milk", "liters", "4", "10.00");
+
+    const first = await agent.post("/api/business/sales").send(milkSale("1")).expect(201);
+    const second = await agent.post("/api/business/sales").send(milkSale("2")).expect(201);
+
+    const sales = client.db(env.MONGODB_DB_NAME).collection("sales");
+    const firstSaved = await sales.findOne({ _id: new ObjectId(first.body.data.sale.id) });
+    const secondSaved = await sales.findOne({ _id: new ObjectId(second.body.data.sale.id) });
+    expect(firstSaved?.costMinor).toBe(1000); // 1 litre at 10.00
+    expect(secondSaved?.costMinor).toBe(2000); // 2 litres from the 30.00 left, at 10.00 each
+  });
+
+  it("counts goods bought in tons against stock sold in kgs", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    // 2 tons for 2000.00 in total: stock is 2000 kgs, worth 2000.00.
+    await buyStock(agent, "Rice", "tons", "2", "1000.00");
+
+    const kgSale = (quantity: string, unit: string) =>
+      saleBody({ items: [{ name: "Rice", quantity, unit, unitPrice: "3.00" }] });
+    const first = await agent.post("/api/business/sales").send(kgSale("500", "kgs")).expect(201);
+    await agent.post("/api/business/sales").send(kgSale("1.5", "tons")).expect(201); // 1500 kgs: exactly what is left
+
+    // The first sale of 500 kgs cost 500.00 (a quarter of the 2000.00 stock).
+    const saved = await client
+      .db(env.MONGODB_DB_NAME)
+      .collection("sales")
+      .findOne({ _id: new ObjectId(first.body.data.sale.id) });
+    expect(saved?.costMinor).toBe(50000);
+
+    const short = await agent.post("/api/business/sales").send(kgSale("1", "kgs")).expect(409);
+    expect(short.body.error.stock).toEqual([
+      { name: "Rice", unit: "kgs", requestedMilli: 1000, availableMilli: 0, reason: "insufficient" },
+    ]);
+  });
+
+  it("sells goods bought in dozens by the piece", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    // 2 dozen for 120.00 in total: 24 pieces at 5.00 each.
+    await buyStock(agent, "Eggs", "dozens", "2", "60.00");
+
+    const pieces = (quantity: string) =>
+      saleBody({ items: [{ name: "Eggs", quantity, unit: "pieces", unitPrice: "1.00" }] });
+    const dozen = (quantity: string) =>
+      saleBody({ items: [{ name: "Eggs", quantity, unit: "dozens", unitPrice: "60.00" }] });
+
+    const five = await agent.post("/api/business/sales").send(pieces("5")).expect(201);
+    const oneDozen = await agent.post("/api/business/sales").send(dozen("1")).expect(201);
+    // 24 - 5 - 12 = 7 pieces left.
+    const sales = client.db(env.MONGODB_DB_NAME).collection("sales");
+    expect((await sales.findOne({ _id: new ObjectId(five.body.data.sale.id) }))?.costMinor).toBe(2500);
+    expect((await sales.findOne({ _id: new ObjectId(oneDozen.body.data.sale.id) }))?.costMinor).toBe(6000);
+
+    const short = await agent.post("/api/business/sales").send(pieces("8")).expect(409);
+    expect(short.body.error.stock).toEqual([
+      { name: "Eggs", unit: "pieces", requestedMilli: 8000, availableMilli: 7000, reason: "insufficient" },
+    ]);
+  });
+
+  it("says when a product is kept in another kind of unit, and refuses units outside the list", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    await buyStock(agent, "Rice", "kgs", "5", "2.00");
+
+    const litres = await agent
+      .post("/api/business/sales")
+      .send(saleBody({ items: [{ name: "Rice", quantity: "1", unit: "liters", unitPrice: "2.00" }] }))
+      .expect(409);
+    expect(litres.body.error.stock).toEqual([
+      { name: "Rice", unit: "liters", requestedMilli: 1000, availableMilli: 0, reason: "other_unit", keptIn: "kgs" },
+    ]);
+
+    const oldUnit = await agent
+      .post("/api/business/sales")
+      .send(saleBody({ items: [{ name: "Rice", quantity: "1", unit: "L", unitPrice: "2.00" }] }))
+      .expect(400);
+    expect(Object.keys(oldUnit.body.error.fields)).toEqual(["items"]);
   });
 });

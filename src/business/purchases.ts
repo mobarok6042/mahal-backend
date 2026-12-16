@@ -5,6 +5,8 @@ import { z } from "zod";
 import type { Auth } from "../auth/auth.js";
 import { businessCollection } from "./business.js";
 import type { ImageStorage } from "../media/images.js";
+import { addStock } from "./stock.js";
+import { unitSchema } from "./units.js";
 
 /** Largest accepted photo, as a base64 data URL (about 500 KB of image). */
 export const MAX_PHOTO_CHARS = 700_000;
@@ -19,7 +21,7 @@ export const purchaseSchema = z.object({
     (value) => Number(value) > 0,
     "Quantity must be more than zero.",
   ),
-  unit: z.string().trim().min(1, "Enter a unit, such as kg or pcs.").max(20, "Unit must be 20 characters or fewer."),
+  unit: unitSchema,
   unitPrice: decimalText(/^\d{1,9}(\.\d{1,2})?$/, "Enter a price with up to 2 decimal places.").refine(
     (value) => Number(value) >= 0,
     "Price cannot be negative.",
@@ -182,6 +184,18 @@ export function purchasesRouter({
       createdAt: now,
     };
     const { insertedId } = await purchases.insertOne(doc);
+    try {
+      await addStock(db, scope.businessId, {
+        name,
+        unit,
+        quantityMilli: amounts.quantityMilli,
+        totalMinor: amounts.totalMinor,
+      });
+    } catch (err) {
+      // Keep the purchase and the stock in step: if the stock could not be added, drop the purchase.
+      await purchases.deleteOne({ _id: insertedId });
+      throw err;
+    }
     res.status(201).json({
       data: {
         purchase: {
