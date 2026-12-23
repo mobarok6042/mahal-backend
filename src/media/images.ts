@@ -25,7 +25,11 @@ export const MAX_IMAGE_WIDTH = 1600;
  * Applied when the image is stored: resize down to MAX_IMAGE_WIDTH (never up),
  * automatic compression, and removal of metadata such as camera GPS coordinates.
  */
-export const STORED_TRANSFORMATION = `c_limit,w_${MAX_IMAGE_WIDTH},q_auto,fl_strip_profile`;
+export const STORED_TRANSFORMATION = [
+  { crop: "limit", width: MAX_IMAGE_WIDTH },
+  { quality: "auto" },
+  { flags: "strip_profile" },
+];
 
 /** Delivery address for a stored image: the browser gets the best format it supports. */
 export function deliveryUrl(publicId: string): string {

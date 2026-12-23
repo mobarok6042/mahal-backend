@@ -47,9 +47,10 @@ describe("cloudinary image storage", () => {
         transformation: STORED_TRANSFORMATION,
       }),
     );
-    expect(STORED_TRANSFORMATION).toContain("w_1600");
-    expect(STORED_TRANSFORMATION).toContain("q_auto");
-    expect(STORED_TRANSFORMATION).toContain("fl_strip_profile");
+    // Structured form: the Cloudinary SDK rejects a raw "c_limit,..." string as an unknown transformation.
+    expect(STORED_TRANSFORMATION).toContainEqual({ crop: "limit", width: 1600 });
+    expect(STORED_TRANSFORMATION).toContainEqual({ quality: "auto" });
+    expect(STORED_TRANSFORMATION).toContainEqual({ flags: "strip_profile" });
     expect(stored).toEqual({ publicId: "mahal/biz/abc123", url: "https://res.cloudinary.test/mahal/biz/abc123" });
   });
 
