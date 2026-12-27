@@ -648,3 +648,67 @@ describe("expenses", () => {
     expect(summary.recentExpenses.map((e: { title: string }) => e.title)).toEqual(["Electricity", "Shop rent"]);
   });
 });
+
+describe("goods", () => {
+  it("lists every good with its latest buying date, price and photo, and bought and left quantities", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Milk", quantity: "10", unit: "liters", unitPrice: "5.00", date: today })
+      .expect(201);
+    await agent
+      .post("/api/business/purchases")
+      .send({
+        name: "Milk",
+        quantity: "2",
+        unit: "liters",
+        unitPrice: "6.00",
+        date: today,
+        photo: "data:image/png;base64,iVBORw0KGgo=",
+      })
+      .expect(201);
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Rice", quantity: "2", unit: "tons", unitPrice: "1000.00", date: "2026-01-02" })
+      .expect(201);
+
+    const sell = (name: string, quantity: string, unit: string, unitPrice: string) =>
+      agent
+        .post("/api/business/sales")
+        .send({
+          sellerName: "Karim",
+          soldAt: new Date().toISOString(),
+          items: [{ name, quantity, unit, unitPrice }],
+        })
+        .expect(201);
+    await sell("Milk", "3", "liters", "9.00");
+    await sell("Rice", "500", "kgs", "3.00");
+
+    const res = await agent.get("/api/business/goods").expect(200);
+    const goods = res.body.data.goods;
+    expect(goods.map((g: { name: string }) => g.name)).toEqual(["Milk", "Rice"]);
+    expect(goods[0]).toMatchObject({
+      name: "Milk",
+      unit: "liters",
+      boughtMilli: 12000,
+      leftMilli: 9000,
+      lastBoughtOn: today,
+      lastUnitPriceMinor: 600,
+      lastPurchaseUnit: "liters",
+    });
+    expect(goods[0].photoUrl).toMatch(/^https:\/\/images\.example\.test\//);
+    expect(goods[1]).toMatchObject({
+      name: "Rice",
+      unit: "kgs",
+      boughtMilli: 2000000, // 2 tons
+      leftMilli: 1500000, // 500 kgs sold
+      lastBoughtOn: "2026-01-02",
+      lastUnitPriceMinor: 100000,
+      lastPurchaseUnit: "tons",
+      photoUrl: null,
+    });
+  });
+});
