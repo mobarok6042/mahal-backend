@@ -135,6 +135,31 @@ function toPublic(doc: SaleDoc & { _id: ObjectId }) {
   };
 }
 
+/** A day's sales report is asked for by its business date. */
+const reportQuerySchema = z.object({
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a date as YYYY-MM-DD.")
+    .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00Z`)), "Enter a real date."),
+});
+
+/** What the owner is shown for a day: every sale, and the day added up. */
+function reportTotals(docs: SaleDoc[]) {
+  const totals = docs.reduce(
+    (sum, doc) => ({
+      salesCount: sum.salesCount + 1,
+      productCount: sum.productCount + doc.items.length,
+      subtotalMinor: sum.subtotalMinor + doc.subtotalMinor,
+      vatMinor: sum.vatMinor + doc.vatMinor,
+      totalMinor: sum.totalMinor + doc.totalMinor,
+      costMinor: sum.costMinor + doc.costMinor,
+    }),
+    { salesCount: 0, productCount: 0, subtotalMinor: 0, vatMinor: 0, totalMinor: 0, costMinor: 0 },
+  );
+  // Profit is on the goods sold: VAT is the tax authority's, not the shop's.
+  return { ...totals, grossProfitMinor: totals.subtotalMinor - totals.costMinor };
+}
+
 /** Error body for a sale that asks for goods that are not in stock, or more than is in stock. */
 function stockError(stock: StockShortfall[]) {
   return {
@@ -174,6 +199,34 @@ export function salesRouter({ auth, db }: { auth: Auth; db: Db }) {
       .limit(20)
       .toArray();
     res.json({ data: { sales: docs.map((doc) => toPublic(doc as SaleDoc & { _id: ObjectId })) } });
+  });
+
+  // Every sale of one business day, oldest first, with the day's totals.
+  router.get("/report", async (req, res) => {
+    const scope = await requireBusiness(req, res);
+    if (!scope) return;
+
+    const parsed = reportQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: "Check the date.",
+          fields: z.flattenError(parsed.error).fieldErrors,
+        },
+      });
+      return;
+    }
+
+    const { date } = parsed.data;
+    const docs = (await sales
+      .find({ businessId: scope.businessId, status: "completed", businessDate: date })
+      .sort({ soldAt: 1, createdAt: 1 })
+      .toArray()) as (SaleDoc & { _id: ObjectId })[];
+
+    res.json({
+      data: { report: { date, sales: docs.map(toPublic), totals: reportTotals(docs) } },
+    });
   });
 
   router.post("/", async (req, res) => {

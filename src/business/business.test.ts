@@ -712,3 +712,63 @@ describe("goods", () => {
     });
   });
 });
+
+describe("sales report", () => {
+  it("gives every sale of a day, with the day added up", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Milk", quantity: "20", unit: "liters", unitPrice: "5.00", date: today })
+      .expect(201);
+
+    const sell = (customerName: string, quantity: string) =>
+      agent
+        .post("/api/business/sales")
+        .send({
+          customerName,
+          sellerName: "Karim",
+          soldAt: new Date().toISOString(),
+          vatPercent: "10",
+          items: [{ name: "Milk", quantity, unit: "liters", unitPrice: "10.00" }],
+        })
+        .expect(201);
+    await sell("Rahim Uddin", "2");
+    await sell("Nadia Islam", "3");
+
+    const res = await agent.get(`/api/business/sales/report?date=${today}`).expect(200);
+    const report = res.body.data.report;
+    expect(report.date).toBe(today);
+    expect(report.sales.map((sale: { customerName: string }) => sale.customerName)).toEqual([
+      "Rahim Uddin",
+      "Nadia Islam",
+    ]);
+    expect(report.sales[0].items).toEqual([
+      { name: "Milk", quantityMilli: 2000, unit: "liters", unitPriceMinor: 1000, lineTotalMinor: 2000 },
+    ]);
+    expect(report.sales[0].customerPhone).toBeNull();
+    expect(report.totals).toEqual({
+      salesCount: 2,
+      productCount: 2,
+      subtotalMinor: 5000, // 20.00 + 30.00
+      vatMinor: 500, // 10% of each
+      totalMinor: 5500,
+      costMinor: 2500, // 5 litres at 5.00
+      grossProfitMinor: 2500,
+    });
+  });
+
+  it("gives an empty report for a day with no sales, and refuses a bad date", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+
+    const empty = await agent.get("/api/business/sales/report?date=2026-03-04").expect(200);
+    expect(empty.body.data.report.sales).toEqual([]);
+    expect(empty.body.data.report.totals.salesCount).toBe(0);
+
+    const bad = await agent.get("/api/business/sales/report?date=04-03-2026").expect(400);
+    expect(bad.body.error.fields.date[0]).toBe("Enter a date as YYYY-MM-DD.");
+  });
+});
