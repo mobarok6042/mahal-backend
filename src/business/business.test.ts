@@ -803,6 +803,64 @@ describe("goods", () => {
   });
 });
 
+describe("removing a good", () => {
+  it("takes it off the list, keeps the history, and brings it back when it is bought again", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+    const buy = (name: string, quantity: string, unit: string, unitPrice: string) =>
+      agent.post("/api/business/purchases").send({ name, quantity, unit, unitPrice, date: today }).expect(201);
+
+    await buy("Milk", "10", "liters", "5.00");
+    await buy("Rice", "100", "kgs", "2.00");
+
+    const removed = await agent.delete("/api/business/goods/rice:kgs").expect(200);
+    expect(removed.body.data.removed).toBe("rice:kgs");
+
+    // Gone from the goods list, and its stock no longer counts towards the stock value.
+    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(goods.map((g: { name: string }) => g.name)).toEqual(["Milk"]);
+    const summary = (await agent.get("/api/business/dashboard").expect(200)).body.data.summary;
+    expect(summary.stock.productCount).toBe(1);
+    expect(summary.stock.valueMinor).toBe(5000);
+
+    // The purchase itself is untouched, so the month's spending still shows it.
+    const purchases = (await agent.get("/api/business/purchases").expect(200)).body.data.purchases;
+    expect(purchases).toHaveLength(2);
+
+    // It cannot be sold while it is off the list.
+    const sale = await agent
+      .post("/api/business/sales")
+      .send({
+        sellerName: "Karim",
+        soldAt: new Date().toISOString(),
+        items: [{ name: "Rice", quantity: "1", unit: "kgs", unitPrice: "3.00" }],
+      });
+    expect(sale.status).toBe(409);
+
+    // Buying it again puts it back, starting from the new batch.
+    await buy("Rice", "20", "kgs", "2.50");
+    const back = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(back.map((g: { name: string; leftMilli: number }) => [g.name, g.leftMilli])).toEqual([
+      ["Milk", 10000],
+      ["Rice", 20000],
+    ]);
+  });
+
+  it("needs a session, a business and a good that exists", async () => {
+    const anonymous = await request(app).delete("/api/business/goods/rice:kgs");
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    expect((await agent.delete("/api/business/goods/rice:kgs")).status).toBe(404);
+
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const missing = await agent.delete("/api/business/goods/rice:kgs");
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("GOOD_NOT_FOUND");
+  });
+});
+
 describe("sales report", () => {
   it("gives every sale of a day, with the day added up", async () => {
     const agent = await signedInAgent();

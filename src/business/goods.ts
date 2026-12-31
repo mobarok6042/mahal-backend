@@ -48,7 +48,12 @@ function inBaseUnit(
   return { baseUnit: unit, baseQuantityMilli: quantityMilli };
 }
 
-/** Every good the business has bought (and any stock record without purchases), sorted by name. */
+/** The key a goods row is listed under: its name and the unit its stock is kept in. */
+function goodsKey(nameKey: string, unit: string): string {
+  return `${nameKey}\u0000${unit}`;
+}
+
+/** Every good the business has bought (and any stock record without purchases), sorted by name. Removed goods are left out. */
 export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem[]> {
   const purchases = await purchasesCollection(db)
     .find({ businessId })
@@ -60,7 +65,7 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
   const rows = new Map<string, Row>();
   for (const purchase of purchases) {
     const { baseUnit, baseQuantityMilli } = inBaseUnit(purchase.quantityMilli, purchase.unit, purchase.piecesPerBox);
-    const key = `${stockKey(purchase.name)}\u0000${baseUnit}`;
+    const key = goodsKey(stockKey(purchase.name), baseUnit);
     let row = rows.get(key);
     if (!row) {
       row = {
@@ -80,8 +85,13 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
     if (!row.photoUrl && purchase.photo) row.photoUrl = purchase.photo.url;
   }
 
+  // A good the owner removed stays out of the list, however much of it was bought in the past.
+  const removed = new Set(
+    products.filter((product) => product.active === false).map((product) => goodsKey(product.nameKey, product.unit)),
+  );
+
   for (const product of products) {
-    const key = `${product.nameKey}\u0000${product.unit}`;
+    const key = goodsKey(product.nameKey, product.unit);
     const row = rows.get(key);
     if (row) {
       row.leftMilli = product.stockQtyMilli;
@@ -102,6 +112,7 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
   }
 
   return [...rows.entries()]
+    .filter(([key]) => !removed.has(key))
     .map(([key, row]) => ({ id: key.replace("\u0000", ":"), ...row }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -123,6 +134,41 @@ export function goodsRouter({ auth, db }: { auth: Auth; db: Db }) {
       return;
     }
     res.json({ data: { goods: await listGoods(db, business._id) } });
+  });
+
+  /**
+   * Takes a good off the goods list. Purchases and sales already recorded are kept, and so is the
+   * product record, marked inactive, so the figures for past months do not change. What is left on
+   * hand is written off, because the owner is saying they no longer carry it.
+   */
+  router.delete("/:id", async (req, res) => {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session) {
+      res.status(401).json({ error: { code: "AUTH_REQUIRED", message: "Sign in required." } });
+      return;
+    }
+    const business = await businesses.findOne({ ownerId: session.user.id });
+    if (!business?._id) {
+      res.status(404).json({ error: { code: "BUSINESS_NOT_FOUND", message: "Create your business first." } });
+      return;
+    }
+
+    const good = (await listGoods(db, business._id)).find((item) => item.id === req.params.id);
+    if (!good) {
+      res.status(404).json({ error: { code: "GOOD_NOT_FOUND", message: "That product is not on your goods list." } });
+      return;
+    }
+
+    const now = new Date();
+    await productsCollection(db).updateOne(
+      { businessId: business._id, nameKey: stockKey(good.name), unit: good.unit },
+      {
+        $set: { active: false, name: good.name, stockQtyMilli: 0, stockValueMinor: 0, updatedAt: now },
+        $setOnInsert: { reorderLevelMilli: 0, createdAt: now },
+      },
+      { upsert: true },
+    );
+    res.json({ data: { removed: good.id } });
   });
 
   return router;
