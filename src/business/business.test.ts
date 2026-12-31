@@ -861,6 +861,106 @@ describe("removing a good", () => {
   });
 });
 
+describe("the low stock alert", () => {
+  it("warns before a good runs out, using a level taken from the last delivery", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+    const sell = (quantity: string) =>
+      agent
+        .post("/api/business/sales")
+        .send({
+          sellerName: "Karim",
+          soldAt: new Date().toISOString(),
+          items: [{ name: "Rice", quantity, unit: "kgs", unitPrice: "3.00" }],
+        })
+        .expect(201);
+    const summary = async () => (await agent.get("/api/business/dashboard").expect(200)).body.data.summary;
+
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Rice", quantity: "100", unit: "kgs", unitPrice: "2.00", date: today })
+      .expect(201);
+
+    // A fifth of the delivery, until the owner says otherwise.
+    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(goods[0]).toMatchObject({ name: "Rice", reorderLevelMilli: 20000, reorderLevelSetByOwner: false });
+    expect((await summary()).stock.lowStockCount).toBe(0);
+
+    await sell("85");
+    const low = await summary();
+    expect(low.stock.lowStockCount).toBe(1);
+    expect(low.lowStock[0]).toMatchObject({
+      name: "Rice",
+      unit: "kgs",
+      qtyMilli: 15000,
+      reorderLevelMilli: 20000,
+    });
+
+    // Once it has finished it is out of stock, which is its own alert, so it stops counting as low.
+    await sell("15");
+    const empty = await summary();
+    expect(empty.stock.lowStockCount).toBe(0);
+    expect(empty.lowStock).toEqual([]);
+  });
+
+  it("keeps the level the owner sets, and turns the alert off at zero", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+    const buy = (quantity: string) =>
+      agent
+        .post("/api/business/purchases")
+        .send({ name: "Milk", quantity, unit: "liters", unitPrice: "5.00", date: today })
+        .expect(201);
+    const summary = async () => (await agent.get("/api/business/dashboard").expect(200)).body.data.summary;
+
+    await buy("10");
+    const set = await agent.put("/api/business/goods/milk:liters/alert").send({ level: "4" }).expect(200);
+    expect(set.body.data.good).toMatchObject({ reorderLevelMilli: 4000, reorderLevelSetByOwner: true });
+
+    // A bigger delivery would have raised the automatic level, but the owner's choice stands.
+    await buy("50");
+    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(goods[0]).toMatchObject({ leftMilli: 60000, reorderLevelMilli: 4000, reorderLevelSetByOwner: true });
+    expect((await summary()).stock.lowStockCount).toBe(0);
+
+    await agent
+      .post("/api/business/sales")
+      .send({
+        sellerName: "Karim",
+        soldAt: new Date().toISOString(),
+        items: [{ name: "Milk", quantity: "57", unit: "liters", unitPrice: "9.00" }],
+      })
+      .expect(201);
+    expect((await summary()).stock.lowStockCount).toBe(1);
+
+    await agent.put("/api/business/goods/milk:liters/alert").send({ level: "0" }).expect(200);
+    expect((await summary()).stock.lowStockCount).toBe(0);
+  });
+
+  it("needs a session, a business, a good that exists and a sensible level", async () => {
+    const anonymous = await request(app).put("/api/business/goods/rice:kgs/alert").send({ level: "5" });
+    expect(anonymous.status).toBe(401);
+
+    const agent = await signedInAgent();
+    expect((await agent.put("/api/business/goods/rice:kgs/alert").send({ level: "5" })).status).toBe(404);
+
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const missing = await agent.put("/api/business/goods/rice:kgs/alert").send({ level: "5" });
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("GOOD_NOT_FOUND");
+
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Rice", quantity: "100", unit: "kgs", unitPrice: "2.00", date: businessDateKey(new Date()) })
+      .expect(201);
+    const bad = await agent.put("/api/business/goods/rice:kgs/alert").send({ level: "a lot" });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.fields.level[0]).toBe("Enter a quantity, up to 3 decimal places.");
+  });
+});
+
 describe("sales report", () => {
   it("gives every sale of a day, with the day added up", async () => {
     const agent = await signedInAgent();

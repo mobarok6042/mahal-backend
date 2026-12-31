@@ -19,7 +19,10 @@ export type ProductDoc = {
   piecesPerBox?: number;
   /** Value of the stock on hand in cents, at the average purchase cost. */
   stockValueMinor: number;
+  /** Stock at or below this is running low. 0 means no alert. In thousandths of the base unit. */
   reorderLevelMilli: number;
+  /** True once the owner has chosen the level themselves, so deliveries stop moving it. */
+  reorderLevelSetByOwner?: boolean;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -60,6 +63,15 @@ function inStockUnit(line: StockLine, docs: ProductDoc[]): { unit: string; quant
   // Goods bought by the box before box sizes were asked for are still counted in whole boxes.
   const inBoxes = docs.find((doc) => doc.unit === "boxes");
   return inBoxes ? { unit: "boxes", quantityMilli: line.quantityMilli } : null;
+}
+
+/**
+ * The alert level a good gets while the owner has not set one: a fifth of the delivery just booked in,
+ * rounded to a whole unit, so a shop that buys 100 kgs at a time is warned at 20 kgs. Never below one
+ * whole unit, because an alert at a fraction of a piece would never be useful.
+ */
+export function defaultReorderLevelMilli(batchQuantityMilli: number): number {
+  return Math.max(1000, Math.round(batchQuantityMilli / 5 / 1000) * 1000);
 }
 
 export function stockKey(name: string): string {
@@ -115,6 +127,12 @@ export async function addStock(
     // Another request created this product at the same moment, so add to that one.
     await products.updateOne(filter, update);
   }
+
+  // The low-stock alert follows the size of the latest delivery, until the owner sets their own level.
+  await products.updateOne(
+    { ...filter, reorderLevelSetByOwner: { $ne: true } },
+    { $set: { reorderLevelMilli: defaultReorderLevelMilli(baseQuantityMilli) } },
+  );
 }
 
 /**

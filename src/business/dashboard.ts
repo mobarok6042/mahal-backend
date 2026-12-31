@@ -103,6 +103,8 @@ export async function getDashboardSummary(
         businessId,
         active: true,
         reorderLevelMilli: { $gt: 0 },
+        // A good that has finished is out of stock, which is its own alert; this list is what is about to finish.
+        stockQtyMilli: { $gt: 0 },
         $expr: { $lte: ["$stockQtyMilli", "$reorderLevelMilli"] },
       }),
       db
@@ -111,6 +113,7 @@ export async function getDashboardSummary(
           businessId,
           active: true,
           reorderLevelMilli: { $gt: 0 },
+          stockQtyMilli: { $gt: 0 },
           $expr: { $lte: ["$stockQtyMilli", "$reorderLevelMilli"] },
         })
         .sort({ stockQtyMilli: 1 })

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { fromNodeHeaders } from "better-auth/node";
 import type { Db, ObjectId } from "mongodb";
+import { z } from "zod";
 import type { Auth } from "../auth/auth.js";
 import { businessCollection } from "./business.js";
 import { purchasesCollection } from "./purchases.js";
@@ -19,6 +20,10 @@ export type GoodsItem = {
   leftMilli: number | null;
   /** Pieces in a box, from the latest purchase by the box. Null when it was never bought that way. */
   piecesPerBox: number | null;
+  /** Stock at or below this is running low, in thousandths of `unit`. 0 means no alert. */
+  reorderLevelMilli: number;
+  /** True when the owner chose the alert level. False while it follows the size of the last delivery. */
+  reorderLevelSetByOwner: boolean;
   /** Date of the latest purchase (YYYY-MM-DD). */
   lastBoughtOn: string | null;
   /** Price per unit of the latest purchase, in cents, in the unit it was bought in. */
@@ -74,6 +79,8 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
         boughtMilli: 0,
         leftMilli: null,
         piecesPerBox: null,
+        reorderLevelMilli: 0,
+        reorderLevelSetByOwner: false,
         lastBoughtOn: purchase.businessDate,
         lastUnitPriceMinor: purchase.unitPriceMinor,
         lastPurchaseUnit: purchase.unit,
@@ -96,6 +103,8 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
     if (row) {
       row.leftMilli = product.stockQtyMilli;
       row.piecesPerBox = product.piecesPerBox ?? null;
+      row.reorderLevelMilli = product.reorderLevelMilli ?? 0;
+      row.reorderLevelSetByOwner = product.reorderLevelSetByOwner === true;
     } else {
       rows.set(key, {
         name: product.name,
@@ -103,6 +112,8 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
         boughtMilli: 0,
         leftMilli: product.stockQtyMilli,
         piecesPerBox: product.piecesPerBox ?? null,
+        reorderLevelMilli: product.reorderLevelMilli ?? 0,
+        reorderLevelSetByOwner: product.reorderLevelSetByOwner === true,
         lastBoughtOn: null,
         lastUnitPriceMinor: null,
         lastPurchaseUnit: null,
@@ -116,6 +127,15 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
     .map(([key, row]) => ({ id: key.replace("\u0000", ":"), ...row }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
+
+/** A low-stock alert level, in the good's own unit. Zero turns the alert off. */
+export const alertLevelSchema = z.object({
+  level: z
+    .string()
+    .trim()
+    .regex(/^\d{1,9}(\.\d{1,3})?$/, "Enter a quantity, up to 3 decimal places.")
+    .refine((value) => Number(value) >= 0, "An alert level cannot be negative."),
+});
 
 /** Routes for the goods list: every good with its photo, latest buying date and price, and quantities. */
 export function goodsRouter({ auth, db }: { auth: Auth; db: Db }) {
@@ -169,6 +189,58 @@ export function goodsRouter({ auth, db }: { auth: Auth; db: Db }) {
       { upsert: true },
     );
     res.json({ data: { removed: good.id } });
+  });
+
+  /**
+   * Sets the level at which a good counts as running low, in the unit its stock is kept in. Once the
+   * owner has set it, deliveries no longer move it. Zero turns the alert off for that good.
+   */
+  router.put("/:id/alert", async (req, res) => {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session) {
+      res.status(401).json({ error: { code: "AUTH_REQUIRED", message: "Sign in required." } });
+      return;
+    }
+    const business = await businesses.findOne({ ownerId: session.user.id });
+    if (!business?._id) {
+      res.status(404).json({ error: { code: "BUSINESS_NOT_FOUND", message: "Create your business first." } });
+      return;
+    }
+
+    const parsed = alertLevelSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: "Check the highlighted fields.",
+          fields: z.flattenError(parsed.error).fieldErrors,
+        },
+      });
+      return;
+    }
+
+    const good = (await listGoods(db, business._id)).find((item) => item.id === req.params.id);
+    if (!good) {
+      res.status(404).json({ error: { code: "GOOD_NOT_FOUND", message: "That product is not on your goods list." } });
+      return;
+    }
+    // Bought before stock was tracked, so there is no stock figure to compare an alert level with.
+    if (good.leftMilli === null) {
+      res.status(409).json({
+        error: {
+          code: "STOCK_NOT_TRACKED",
+          message: "This product has no stock record yet. Buy a batch of it, then set the alert.",
+        },
+      });
+      return;
+    }
+
+    const reorderLevelMilli = Math.round(Number(parsed.data.level) * 1000);
+    await productsCollection(db).updateOne(
+      { businessId: business._id, nameKey: stockKey(good.name), unit: good.unit },
+      { $set: { reorderLevelMilli, reorderLevelSetByOwner: true, updatedAt: new Date() } },
+    );
+    res.json({ data: { good: { ...good, reorderLevelMilli, reorderLevelSetByOwner: true } } });
   });
 
   return router;
