@@ -1,5 +1,5 @@
 import type { Collection, Db, ObjectId } from "mongodb";
-import { toBaseQuantity, type Unit } from "./units.js";
+import { needsBoxSize, toBaseQuantity, type Unit } from "./units.js";
 
 /**
  * Stock on hand for one product. A product is identified by its name (ignoring case and extra spaces) and its
@@ -15,6 +15,8 @@ export type ProductDoc = {
   active: boolean;
   /** Quantity on hand, in thousandths of the base unit. */
   stockQtyMilli: number;
+  /** Pieces in a box, from the latest purchase in boxes. Absent when the good was never bought by the box. */
+  piecesPerBox?: number;
   /** Value of the stock on hand in cents, at the average purchase cost. */
   stockValueMinor: number;
   reorderLevelMilli: number;
@@ -40,6 +42,25 @@ export type StockShortfall = {
 
 /** A line of a sale, in the unit it was entered in. */
 export type StockLine = { name: string; unit: Unit; quantityMilli: number };
+
+/**
+ * What one line asks for, in the unit that good's stock is kept in. Boxes need the box size the shop
+ * recorded when buying, so they are resolved against the products on hand; null means the box size is
+ * unknown, and nothing may be taken. `docs` are the products for this name, in any unit.
+ */
+function inStockUnit(line: StockLine, docs: ProductDoc[]): { unit: string; quantityMilli: number } | null {
+  if (!needsBoxSize(line.unit)) {
+    const { baseUnit, baseQuantityMilli } = toBaseQuantity(line.quantityMilli, line.unit);
+    return { unit: baseUnit, quantityMilli: baseQuantityMilli };
+  }
+  const inPieces = docs.find((doc) => doc.unit === "pieces" && doc.piecesPerBox);
+  if (inPieces?.piecesPerBox) {
+    return { unit: "pieces", quantityMilli: line.quantityMilli * inPieces.piecesPerBox };
+  }
+  // Goods bought by the box before box sizes were asked for are still counted in whole boxes.
+  const inBoxes = docs.find((doc) => doc.unit === "boxes");
+  return inBoxes ? { unit: "boxes", quantityMilli: line.quantityMilli } : null;
+}
 
 export function stockKey(name: string): string {
   return name.trim().replace(/\s+/g, " ").toLowerCase();
@@ -71,15 +92,20 @@ function isDuplicateKey(err: unknown): boolean {
 export async function addStock(
   db: Db,
   businessId: ObjectId,
-  purchase: { name: string; unit: Unit; quantityMilli: number; totalMinor: number },
+  purchase: { name: string; unit: Unit; quantityMilli: number; totalMinor: number; piecesPerBox?: number },
 ): Promise<void> {
   const products = productsCollection(db);
-  const { baseUnit, baseQuantityMilli } = toBaseQuantity(purchase.quantityMilli, purchase.unit);
+  const { baseUnit, baseQuantityMilli } = toBaseQuantity(purchase.quantityMilli, purchase.unit, purchase.piecesPerBox);
   const now = new Date();
   const filter = { businessId, nameKey: stockKey(purchase.name), unit: baseUnit };
   const update = {
     $inc: { stockQtyMilli: baseQuantityMilli, stockValueMinor: purchase.totalMinor },
-    $set: { active: true, updatedAt: now },
+    // A box bought today sets the box size, so selling by the box uses the pack the shop has.
+    $set: {
+      active: true,
+      updatedAt: now,
+      ...(needsBoxSize(purchase.unit) && purchase.piecesPerBox ? { piecesPerBox: purchase.piecesPerBox } : {}),
+    },
     $setOnInsert: { name: purchase.name.trim(), reorderLevelMilli: 0, createdAt: now },
   };
   try {
@@ -96,28 +122,48 @@ export async function addStock(
  * so two lines for the same product are checked together.
  */
 export async function findShortfalls(db: Db, businessId: ObjectId, lines: StockLine[]): Promise<StockShortfall[]> {
-  const needed = new Map<string, { name: string; unit: string; nameKey: string; requestedMilli: number }>();
-  for (const line of lines) {
-    const nameKey = stockKey(line.name);
-    const { baseUnit, baseQuantityMilli } = toBaseQuantity(line.quantityMilli, line.unit);
-    const key = `${nameKey}\u0000${baseUnit}`;
-    const entry = needed.get(key);
-    if (entry) entry.requestedMilli += baseQuantityMilli;
-    else needed.set(key, { name: line.name, unit: baseUnit, nameKey, requestedMilli: baseQuantityMilli });
-  }
-  if (needed.size === 0) return [];
+  if (lines.length === 0) return [];
 
-  const entries = [...needed.values()];
+  // The products come first: a line in boxes cannot be converted until its box size is known.
   const docs = await productsCollection(db)
     .find({
       businessId,
       active: true,
-      nameKey: { $in: [...new Set(entries.map((entry) => entry.nameKey))] },
+      nameKey: { $in: [...new Set(lines.map((line) => stockKey(line.name)))] },
     })
     .toArray();
+
+  const needed = new Map<string, { name: string; unit: string; nameKey: string; requestedMilli: number }>();
+  const unknownBoxSize: StockShortfall[] = [];
+  for (const line of lines) {
+    const nameKey = stockKey(line.name);
+    const asked = inStockUnit(
+      line,
+      docs.filter((doc) => doc.nameKey === nameKey),
+    );
+    if (!asked) {
+      // Never bought by the box, so there is no pack size to sell by.
+      unknownBoxSize.push({
+        name: line.name,
+        unit: line.unit,
+        requestedMilli: line.quantityMilli,
+        availableMilli: 0,
+        reason: "other_unit",
+        keptIn: docs.find((doc) => doc.nameKey === nameKey)?.unit ?? "pieces",
+      });
+      continue;
+    }
+    const key = `${nameKey}\u0000${asked.unit}`;
+    const entry = needed.get(key);
+    if (entry) entry.requestedMilli += asked.quantityMilli;
+    else needed.set(key, { name: line.name, unit: asked.unit, nameKey, requestedMilli: asked.quantityMilli });
+  }
+  if (needed.size === 0) return unknownBoxSize;
+
+  const entries = [...needed.values()];
   const onHand = new Map(docs.map((doc) => [`${doc.nameKey}\u0000${doc.unit}`, doc.stockQtyMilli]));
 
-  const shortfalls: StockShortfall[] = [];
+  const shortfalls: StockShortfall[] = [...unknownBoxSize];
   for (const entry of entries) {
     const available = onHand.get(`${entry.nameKey}\u0000${entry.unit}`);
     if (available === undefined) {
@@ -162,26 +208,32 @@ export type TakenStock = { productId: ObjectId; quantityMilli: number; costMinor
  */
 export async function takeStock(db: Db, businessId: ObjectId, line: StockLine): Promise<TakenStock | null> {
   const products = productsCollection(db);
-  const { baseUnit, baseQuantityMilli } = toBaseQuantity(line.quantityMilli, line.unit);
+  const nameKey = stockKey(line.name);
+  // Only a line in boxes needs a look first, to read the box size off the product.
+  const asked = needsBoxSize(line.unit)
+    ? inStockUnit(line, await products.find({ businessId, nameKey, active: true }).toArray())
+    : inStockUnit(line, []);
+  if (!asked) return null;
+
   const before = await products.findOneAndUpdate(
     {
       businessId,
-      nameKey: stockKey(line.name),
-      unit: baseUnit,
+      nameKey,
+      unit: asked.unit,
       active: true,
-      stockQtyMilli: { $gte: baseQuantityMilli },
+      stockQtyMilli: { $gte: asked.quantityMilli },
     },
-    { $inc: { stockQtyMilli: -baseQuantityMilli }, $set: { updatedAt: new Date() } },
+    { $inc: { stockQtyMilli: -asked.quantityMilli }, $set: { updatedAt: new Date() } },
     { returnDocument: "before" },
   );
   if (!before) return null;
 
   // The cost leaves stock at the average cost of what is on hand before this sale.
-  const costMinor = Math.round((before.stockValueMinor * baseQuantityMilli) / before.stockQtyMilli);
+  const costMinor = Math.round((before.stockValueMinor * asked.quantityMilli) / before.stockQtyMilli);
   if (costMinor !== 0) {
     await products.updateOne({ _id: before._id }, { $inc: { stockValueMinor: -costMinor } });
   }
-  return { productId: before._id, quantityMilli: baseQuantityMilli, costMinor };
+  return { productId: before._id, quantityMilli: asked.quantityMilli, costMinor };
 }
 
 /** Puts back stock taken for a sale that did not complete. */

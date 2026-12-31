@@ -6,7 +6,7 @@ import type { Auth } from "../auth/auth.js";
 import { businessCollection } from "./business.js";
 import type { ImageStorage } from "../media/images.js";
 import { addStock } from "./stock.js";
-import { productKindSchema, unitsForKind, unitSchema } from "./units.js";
+import { needsBoxSize, productKindSchema, unitsForKind, unitSchema } from "./units.js";
 
 /** Largest accepted photo, as a base64 data URL (about 500 KB of image). */
 export const MAX_PHOTO_CHARS = 700_000;
@@ -25,6 +25,11 @@ export const purchaseSchema = z
       "Quantity must be more than zero.",
     ),
     unit: unitSchema,
+    /** How many pieces one box holds. Asked for, and kept, only when buying by the box. */
+    piecesPerBox: decimalText(/^\d{1,5}$/, "Enter how many pieces are in a box.")
+      .refine((value) => Number(value) > 0, "A box must hold at least one piece.")
+      .optional()
+      .or(z.literal("").transform(() => undefined)),
     unitPrice: decimalText(/^\d{1,9}(\.\d{1,2})?$/, "Enter a price with up to 2 decimal places.").refine(
       (value) => Number(value) >= 0,
       "Price cannot be negative.",
@@ -41,12 +46,17 @@ export const purchaseSchema = z
       .or(z.literal("").transform(() => undefined)),
   })
   .superRefine((value, ctx) => {
-    if (!value.kind || unitsForKind(value.kind).includes(value.unit)) return;
-    ctx.addIssue({
-      code: "custom",
-      path: ["unit"],
-      message: `A ${value.kind} is counted in ${unitsForKind(value.kind).join(", ")}.`,
-    });
+    if (value.kind && !unitsForKind(value.kind).includes(value.unit)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["unit"],
+        message: `A ${value.kind} is counted in ${unitsForKind(value.kind).join(", ")}.`,
+      });
+    }
+    // A quantity in boxes means nothing on its own, so the pieces in a box come with it.
+    if (needsBoxSize(value.unit) && !value.piecesPerBox) {
+      ctx.addIssue({ code: "custom", path: ["piecesPerBox"], message: "Enter how many pieces are in a box." });
+    }
   });
 
 type PurchaseDoc = {
@@ -55,6 +65,8 @@ type PurchaseDoc = {
   name: string;
   quantityMilli: number;
   unit: string;
+  /** Pieces in one box, for a purchase bought by the box. */
+  piecesPerBox?: number;
   unitPriceMinor: number;
   totalMinor: number;
   businessDate: string;
@@ -128,6 +140,7 @@ export function purchasesRouter({
           name: doc.name,
           quantityMilli: doc.quantityMilli,
           unit: doc.unit,
+          piecesPerBox: doc.piecesPerBox ?? null,
           unitPriceMinor: doc.unitPriceMinor,
           totalMinor: doc.totalMinor,
           businessDate: doc.businessDate,
@@ -155,6 +168,8 @@ export function purchasesRouter({
     }
 
     const { name, quantity, unit, unitPrice, date, photo } = parsed.data;
+    // Kept only where it means something: a box size on a sack of rice would be noise.
+    const piecesPerBox = needsBoxSize(unit) ? Number(parsed.data.piecesPerBox) : undefined;
 
     // Upload first, so a failed upload leaves no half-saved purchase behind.
     let storedPhoto: PurchaseDoc["photo"];
@@ -188,6 +203,7 @@ export function purchasesRouter({
       businessId: scope.businessId,
       name,
       unit,
+      ...(piecesPerBox ? { piecesPerBox } : {}),
       businessDate: date,
       ...amounts,
       ...(storedPhoto ? { photo: storedPhoto } : {}),
@@ -201,6 +217,7 @@ export function purchasesRouter({
         unit,
         quantityMilli: amounts.quantityMilli,
         totalMinor: amounts.totalMinor,
+        piecesPerBox,
       });
     } catch (err) {
       // Keep the purchase and the stock in step: if the stock could not be added, drop the purchase.
@@ -214,6 +231,7 @@ export function purchasesRouter({
           name,
           quantityMilli: amounts.quantityMilli,
           unit,
+          piecesPerBox: piecesPerBox ?? null,
           unitPriceMinor: amounts.unitPriceMinor,
           totalMinor: amounts.totalMinor,
           businessDate: date,

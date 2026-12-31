@@ -17,6 +17,8 @@ export type GoodsItem = {
   boughtMilli: number;
   /** Stock on hand. Null when the good was bought before stock was tracked. */
   leftMilli: number | null;
+  /** Pieces in a box, from the latest purchase by the box. Null when it was never bought that way. */
+  piecesPerBox: number | null;
   /** Date of the latest purchase (YYYY-MM-DD). */
   lastBoughtOn: string | null;
   /** Price per unit of the latest purchase, in cents, in the unit it was bought in. */
@@ -29,13 +31,19 @@ export type GoodsItem = {
 type Row = Omit<GoodsItem, "id">;
 
 /**
- * Converts a purchase quantity to its base unit. Units saved before the unit list was enforced have no
- * conversion, so they are kept as they were entered.
+ * Converts a purchase quantity to its base unit. A purchase in boxes converts with the box size it was
+ * saved with. Quantities with no conversion — a unit from before the unit list, or a box bought before
+ * box sizes were asked for — are kept as they were entered.
  */
-function inBaseUnit(quantityMilli: number, unit: string): { baseUnit: string; baseQuantityMilli: number } {
+function inBaseUnit(
+  quantityMilli: number,
+  unit: string,
+  piecesPerBox?: number,
+): { baseUnit: string; baseQuantityMilli: number } {
   if (Object.hasOwn(UNIT_BASES, unit)) {
     const { base, factor } = UNIT_BASES[unit as Unit];
-    return { baseUnit: base, baseQuantityMilli: quantityMilli * factor };
+    const perUnit = factor ?? piecesPerBox;
+    if (perUnit) return { baseUnit: base, baseQuantityMilli: quantityMilli * perUnit };
   }
   return { baseUnit: unit, baseQuantityMilli: quantityMilli };
 }
@@ -51,7 +59,7 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
   // Purchases are newest first, so the first purchase seen for a good sets its date, price and photo.
   const rows = new Map<string, Row>();
   for (const purchase of purchases) {
-    const { baseUnit, baseQuantityMilli } = inBaseUnit(purchase.quantityMilli, purchase.unit);
+    const { baseUnit, baseQuantityMilli } = inBaseUnit(purchase.quantityMilli, purchase.unit, purchase.piecesPerBox);
     const key = `${stockKey(purchase.name)}\u0000${baseUnit}`;
     let row = rows.get(key);
     if (!row) {
@@ -60,6 +68,7 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
         unit: baseUnit,
         boughtMilli: 0,
         leftMilli: null,
+        piecesPerBox: null,
         lastBoughtOn: purchase.businessDate,
         lastUnitPriceMinor: purchase.unitPriceMinor,
         lastPurchaseUnit: purchase.unit,
@@ -76,12 +85,14 @@ export async function listGoods(db: Db, businessId: ObjectId): Promise<GoodsItem
     const row = rows.get(key);
     if (row) {
       row.leftMilli = product.stockQtyMilli;
+      row.piecesPerBox = product.piecesPerBox ?? null;
     } else {
       rows.set(key, {
         name: product.name,
         unit: product.unit,
         boughtMilli: 0,
         leftMilli: product.stockQtyMilli,
+        piecesPerBox: product.piecesPerBox ?? null,
         lastBoughtOn: null,
         lastUnitPriceMinor: null,
         lastPurchaseUnit: null,

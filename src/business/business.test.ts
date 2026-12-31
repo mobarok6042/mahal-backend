@@ -256,7 +256,7 @@ describe("purchases", () => {
     expect(Object.keys(res.body.error.fields).sort()).toEqual(["date", "name", "photo", "quantity", "unit", "unitPrice"]);
   });
 
-  it("keeps the unit and the product type in step, and counts boxes on their own", async () => {
+  it("keeps the unit and the product type in step", async () => {
     const agent = await signedInAgent();
     await agent.post("/api/business").send(validBusiness).expect(201);
 
@@ -268,45 +268,82 @@ describe("purchases", () => {
     expect(mismatch.body.error.fields.unit[0]).toBe("A grain is counted in kgs, tons.");
 
     await agent.post("/api/business/purchases").send({ ...validPurchase, kind: "grain", unit: "tons" }).expect(201);
+    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(goods[0]).toMatchObject({ name: "Basmati rice", unit: "kgs", leftMilli: 2_500_000 });
+  });
+
+  it("counts a box as the pieces it holds, and sells it either way", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const byTheBox = {
+      name: "Soap carton",
+      kind: "package",
+      quantity: "4",
+      unit: "boxes",
+      unitPrice: "300.00",
+      date: validPurchase.date,
+    };
+
+    // A quantity in boxes means nothing until the box size is known.
+    const noSize = await agent.post("/api/business/purchases").send(byTheBox);
+    expect(noSize.status).toBe(400);
+    expect(noSize.body.error.fields.piecesPerBox[0]).toBe("Enter how many pieces are in a box.");
+
+    await agent.post("/api/business/purchases").send({ ...byTheBox, piecesPerBox: "50" }).expect(201);
+
+    // 4 boxes of 50 are 200 pieces of stock, and the box size is kept for selling.
+    const bought = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(bought[0]).toMatchObject({ name: "Soap carton", unit: "pieces", leftMilli: 200_000, piecesPerBox: 50 });
+
+    const sell = (quantity: string, unit: string) =>
+      agent
+        .post("/api/business/sales")
+        .send({
+          sellerName: "Karim",
+          soldAt: new Date().toISOString(),
+          items: [{ name: "Soap carton", quantity, unitPrice: "10.00", unit }],
+        });
+
+    await sell("1", "boxes").expect(201);
+    await sell("1", "dozens").expect(201);
+    await sell("8", "pieces").expect(201);
+
+    // 200 pieces less one box of 50, a dozen and 8 pieces.
+    const left = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(left[0].leftMilli).toBe(130_000);
+
+    // Only what is on hand can be sold, counted in whichever unit.
+    const tooMany = await sell("3", "boxes");
+    expect(tooMany.status).toBe(409);
+    expect(tooMany.body.error.stock[0]).toMatchObject({
+      reason: "insufficient",
+      unit: "pieces",
+      requestedMilli: 150_000,
+      availableMilli: 130_000,
+    });
+  });
+
+  it("refuses a sale by the box for a good that was never bought by the box", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
     await agent
       .post("/api/business/purchases")
-      .send({
-        name: "Soap carton",
-        kind: "package",
-        quantity: "4",
-        unit: "boxes",
-        unitPrice: "300.00",
-        date: validPurchase.date,
-      })
+      .send({ name: "Eggs", kind: "package", quantity: "10", unit: "dozens", unitPrice: "60.00", date: validPurchase.date })
       .expect(201);
 
-    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
-    // Tons become stock in kgs; boxes stay boxes, since a box holds whatever the supplier put in it.
-    expect(goods.map((g: { name: string; unit: string; leftMilli: number }) => [g.name, g.unit, g.leftMilli])).toEqual([
-      ["Basmati rice", "kgs", 2_500_000],
-      ["Soap carton", "boxes", 4000],
-    ]);
-
-    const sold = await agent
+    const res = await agent
       .post("/api/business/sales")
       .send({
         sellerName: "Karim",
         soldAt: new Date().toISOString(),
-        items: [{ name: "Soap carton", quantity: "1", unit: "boxes", unitPrice: "400.00" }],
-      })
-      .expect(201);
-    expect(sold.body.data.sale.items[0]).toMatchObject({ unit: "boxes", quantityMilli: 1000 });
-
-    // Boxes do not convert to pieces, so a sale in pieces finds no stock.
-    const inPieces = await agent
-      .post("/api/business/sales")
-      .send({
-        sellerName: "Karim",
-        soldAt: new Date().toISOString(),
-        items: [{ name: "Soap carton", quantity: "1", unit: "pieces", unitPrice: "40.00" }],
+        items: [{ name: "Eggs", quantity: "1", unit: "boxes", unitPrice: "100.00" }],
       });
-    expect(inPieces.status).toBe(409);
-    expect(inPieces.body.error.stock[0]).toMatchObject({ reason: "other_unit", keptIn: "boxes" });
+    expect(res.status).toBe(409);
+    expect(res.body.error.stock[0]).toMatchObject({ reason: "other_unit", keptIn: "pieces" });
+
+    // The stock is untouched: 10 dozens are still 120 pieces.
+    const goods = (await agent.get("/api/business/goods").expect(200)).body.data.goods;
+    expect(goods[0].leftMilli).toBe(120_000);
   });
 
   it("rejects a photo over 500 KB", async () => {

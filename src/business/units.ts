@@ -5,13 +5,13 @@ import { z } from "zod";
  * So goods bought in tons and sold in kgs count against the same stock, and goods bought in dozens are sold in pieces.
  * `factor` is how many base units one of this unit is.
  *
- * Boxes are their own base: a box holds whatever the supplier put in it, so there is no honest factor between
- * boxes and pieces. Goods bought in boxes are sold in boxes.
+ * A box has no fixed factor: it holds as many pieces as the purchase says, so its factor comes with the
+ * quantity rather than from this table.
  */
 export const UNIT_BASES = {
   pieces: { base: "pieces", factor: 1 },
   dozens: { base: "pieces", factor: 12 },
-  boxes: { base: "boxes", factor: 1 },
+  boxes: { base: "pieces", factor: null },
   kgs: { base: "kgs", factor: 1 },
   tons: { base: "kgs", factor: 1000 },
   liters: { base: "liters", factor: 1 },
@@ -57,8 +57,22 @@ export function kindForUnit(unit: string): ProductKind | null {
   return KIND_BY_UNIT.get(unit) ?? null;
 }
 
-/** The base unit for a unit and the quantity converted to it. Both stay integers in thousandths. */
-export function toBaseQuantity(quantityMilli: number, unit: Unit): { baseUnit: string; baseQuantityMilli: number } {
+/** True when a quantity in this unit means nothing until the pieces in a box are known. */
+export function needsBoxSize(unit: string): boolean {
+  return Object.hasOwn(UNIT_BASES, unit) && UNIT_BASES[unit as Unit].factor === null;
+}
+
+/**
+ * The base unit for a unit and the quantity converted to it. Both stay integers in thousandths.
+ * `piecesPerBox` is required for boxes, and ignored for every other unit.
+ */
+export function toBaseQuantity(
+  quantityMilli: number,
+  unit: Unit,
+  piecesPerBox?: number,
+): { baseUnit: string; baseQuantityMilli: number } {
   const { base, factor } = UNIT_BASES[unit];
-  return { baseUnit: base, baseQuantityMilli: quantityMilli * factor };
+  const perUnit = factor ?? piecesPerBox;
+  if (!perUnit) throw new Error(`A quantity in ${unit} needs to know how many pieces are in a box.`);
+  return { baseUnit: base, baseQuantityMilli: quantityMilli * perUnit };
 }
