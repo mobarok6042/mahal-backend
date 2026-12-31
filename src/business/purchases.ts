@@ -6,7 +6,7 @@ import type { Auth } from "../auth/auth.js";
 import { businessCollection } from "./business.js";
 import type { ImageStorage } from "../media/images.js";
 import { addStock } from "./stock.js";
-import { unitSchema } from "./units.js";
+import { productKindSchema, unitsForKind, unitSchema } from "./units.js";
 
 /** Largest accepted photo, as a base64 data URL (about 500 KB of image). */
 export const MAX_PHOTO_CHARS = 700_000;
@@ -15,28 +15,39 @@ const PHOTO_PATTERN = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const decimalText = (pattern: RegExp, message: string) =>
   z.string().trim().regex(pattern, message);
 
-export const purchaseSchema = z.object({
-  name: z.string().trim().min(1, "Enter the item name.").max(120, "Name must be 120 characters or fewer."),
-  quantity: decimalText(/^\d{1,9}(\.\d{1,3})?$/, "Enter a quantity, up to 3 decimal places.").refine(
-    (value) => Number(value) > 0,
-    "Quantity must be more than zero.",
-  ),
-  unit: unitSchema,
-  unitPrice: decimalText(/^\d{1,9}(\.\d{1,2})?$/, "Enter a price with up to 2 decimal places.").refine(
-    (value) => Number(value) >= 0,
-    "Price cannot be negative.",
-  ),
-  date: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a valid date.")
-    .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00Z`)), "Enter a valid date."),
-  photo: z
-    .string()
-    .max(MAX_PHOTO_CHARS, "Photo is too large. Use an image under 500 KB.")
-    .regex(PHOTO_PATTERN, "Photo must be a JPEG, PNG or WebP image.")
-    .optional()
-    .or(z.literal("").transform(() => undefined)),
-});
+export const purchaseSchema = z
+  .object({
+    name: z.string().trim().min(1, "Enter the item name.").max(120, "Name must be 120 characters or fewer."),
+    /** What the product is. The unit already implies it, but when sent the two must agree. */
+    kind: productKindSchema.optional(),
+    quantity: decimalText(/^\d{1,9}(\.\d{1,3})?$/, "Enter a quantity, up to 3 decimal places.").refine(
+      (value) => Number(value) > 0,
+      "Quantity must be more than zero.",
+    ),
+    unit: unitSchema,
+    unitPrice: decimalText(/^\d{1,9}(\.\d{1,2})?$/, "Enter a price with up to 2 decimal places.").refine(
+      (value) => Number(value) >= 0,
+      "Price cannot be negative.",
+    ),
+    date: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a valid date.")
+      .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00Z`)), "Enter a valid date."),
+    photo: z
+      .string()
+      .max(MAX_PHOTO_CHARS, "Photo is too large. Use an image under 500 KB.")
+      .regex(PHOTO_PATTERN, "Photo must be a JPEG, PNG or WebP image.")
+      .optional()
+      .or(z.literal("").transform(() => undefined)),
+  })
+  .superRefine((value, ctx) => {
+    if (!value.kind || unitsForKind(value.kind).includes(value.unit)) return;
+    ctx.addIssue({
+      code: "custom",
+      path: ["unit"],
+      message: `A ${value.kind} is counted in ${unitsForKind(value.kind).join(", ")}.`,
+    });
+  });
 
 type PurchaseDoc = {
   _id?: ObjectId;
