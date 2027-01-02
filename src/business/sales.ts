@@ -94,6 +94,8 @@ export function salesCollection(db: Db): Collection<SaleDoc> {
 /** Invoice numbers are unique per business. Indexes are created at startup. */
 export async function ensureSaleIndexes(db: Db): Promise<void> {
   await salesCollection(db).createIndex({ businessId: 1, invoiceNo: 1 }, { unique: true });
+  // Every dashboard figure and the day's report read one business's sales over a range of days.
+  await salesCollection(db).createIndex({ businessId: 1, businessDate: 1 });
 }
 
 function formatInvoiceNo(seq: number): string {

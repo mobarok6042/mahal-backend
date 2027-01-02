@@ -961,6 +961,70 @@ describe("the low stock alert", () => {
   });
 });
 
+describe("the product sales mix", () => {
+  it("gives each product's share of the month, adding units up and folding the rest into Other", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+    const buy = (name: string, quantity: string, unit: string, unitPrice: string, extra = {}) =>
+      agent
+        .post("/api/business/purchases")
+        .send({ name, quantity, unit, unitPrice, date: today, ...extra })
+        .expect(201);
+    const sell = (items: { name: string; quantity: string; unit: string; unitPrice: string }[]) =>
+      agent
+        .post("/api/business/sales")
+        .send({ sellerName: "Karim", soldAt: new Date().toISOString(), items })
+        .expect(201);
+
+    await buy("Rice", "2", "tons", "1000.00");
+    await buy("Eggs", "20", "dozens", "60.00");
+
+    // Rice earns 3,000; Eggs earns 1,000 across two units that meet in pieces.
+    await sell([{ name: "Rice", quantity: "1000", unit: "kgs", unitPrice: "3.00" }]);
+    await sell([
+      { name: "Eggs", quantity: "5", unit: "dozens", unitPrice: "100.00" },
+      { name: "Eggs", quantity: "50", unit: "pieces", unitPrice: "10.00" },
+    ]);
+
+    const mix = (await agent.get("/api/business/dashboard").expect(200)).body.data.summary.productMix;
+    expect(mix).toEqual([
+      { name: "Rice", revenueMinor: 300000, quantityMilli: 1000000, unit: "kgs" },
+      { name: "Eggs", revenueMinor: 100000, quantityMilli: 110000, unit: "pieces" },
+    ]);
+
+    // The shares are worked out from the same revenue the month is counted on.
+    const summary = (await agent.get("/api/business/dashboard").expect(200)).body.data.summary;
+    expect(mix.reduce((sum: number, row: { revenueMinor: number }) => sum + row.revenueMinor, 0)).toBe(
+      summary.month.revenueMinor,
+    );
+  });
+
+  it("counts a sale by the box in pieces, and is empty before anything is sold", async () => {
+    const agent = await signedInAgent();
+    await agent.post("/api/business").send(validBusiness).expect(201);
+    const today = businessDateKey(new Date());
+
+    expect((await agent.get("/api/business/dashboard").expect(200)).body.data.summary.productMix).toEqual([]);
+
+    await agent
+      .post("/api/business/purchases")
+      .send({ name: "Soap", quantity: "4", unit: "boxes", piecesPerBox: "50", unitPrice: "300.00", date: today })
+      .expect(201);
+    await agent
+      .post("/api/business/sales")
+      .send({
+        sellerName: "Karim",
+        soldAt: new Date().toISOString(),
+        items: [{ name: "Soap", quantity: "2", unit: "boxes", unitPrice: "400.00" }],
+      })
+      .expect(201);
+
+    const mix = (await agent.get("/api/business/dashboard").expect(200)).body.data.summary.productMix;
+    expect(mix).toEqual([{ name: "Soap", revenueMinor: 80000, quantityMilli: 100000, unit: "pieces" }]);
+  });
+});
+
 describe("sales report", () => {
   it("gives every sale of a day, with the day added up", async () => {
     const agent = await signedInAgent();
