@@ -7,8 +7,12 @@ export const REVENUE_DAYS = 7;
 const RECENT_SALES = 5;
 const RECENT_EXPENSES = 5;
 const LOW_STOCK = 5;
-/** Products named one by one in the sales mix. Everything past this is added up as "Other". */
-const MIX_PRODUCTS = 8;
+/**
+ * Products named one by one in the sales mix. Everything past this is added up as "Other". The cap is
+ * high because the page decides what to show: it ranks by money in one view and by quantity in
+ * another, and a product that earns little can still be the one that moves most.
+ */
+const MIX_PRODUCTS = 50;
 
 export type DashboardSummary = {
   currency: string;
@@ -25,8 +29,8 @@ export type DashboardSummary = {
   };
   stock: { valueMinor: number; productCount: number; lowStockCount: number };
   /**
-   * What sold this month, biggest earner first, as a share of the month's revenue. Everything past
-   * the first few products is added up as one "Other" row, so the rows always sum to the month.
+   * What sold this month, biggest earner first. The rows always sum to the month's revenue: anything
+   * past the first fifty products is added up as one "Other" row.
    */
   productMix: ProductMixRow[];
   lowStock: { id: string; name: string; unit: string; qtyMilli: number; reorderLevelMilli: number }[];

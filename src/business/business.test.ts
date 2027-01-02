@@ -962,7 +962,7 @@ describe("the low stock alert", () => {
 });
 
 describe("the product sales mix", () => {
-  it("gives each product's share of the month, adding units up and folding the rest into Other", async () => {
+  it("gives each product's share of the month, adding up units that meet in one base", async () => {
     const agent = await signedInAgent();
     await agent.post("/api/business").send(validBusiness).expect(201);
     const today = businessDateKey(new Date());
